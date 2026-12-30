@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1,viewport-fit=cover">
+<link rel="manifest" href="/manifest.json"><meta name="theme-color" content="#0f1115"><title>浮光</title>
+<style>
+*{box-sizing:border-box}body{background:#0f1115;color:#f7f6f2;margin:auto;padding:6vh 22px;font:16px system-ui;max-width:560px}
+header,section{display:flex;gap:12px;align-items:center}header{justify-content:space-between;margin-bottom:28px}strong{font-size:24px;letter-spacing:.18em}
+input,button,label,textarea,article{background:#161920;color:inherit;border:1px solid #ffffff14;border-radius:18px;padding:16px;font:inherit;width:100%}
+label,button{text-align:center;cursor:pointer}label{padding:28px 0}label:first-child,#save{color:#172017;background:#c6e3ba}i{display:block;font:32px serif;margin-bottom:12px}
+textarea{resize:vertical;margin:12px 0 6px}small,summary,time{color:#a7afbc;font-size:13px}article{margin:10px 0;white-space:pre-wrap;overflow-wrap:anywhere}img{max-width:100%;border-radius:12px;display:block;margin:8px 0}summary{cursor:pointer}details[open]{margin-bottom:18px}p{color:#c6e3ba;min-height:22px}
+</style>
+<header><strong>浮光</strong><small>FUGUANG　/　01</small></header>
+<details id="settings"><summary>连接设置</summary><input id="token" type="password" placeholder="服务器 Token"><button id="connect">保存并连接</button></details>
+<section><label><i>◎</i>拍一张<input hidden id="camera" type="file" accept="image/*" capture="environment"></label><label><i>▧</i>传截屏 / 图片<input hidden id="album" type="file" accept="image/*"></label></section>
+<textarea rows="3" id="memo" placeholder="记一句…   #灵感"></textarea>
+<small id="pending"></small><button id="save">记一句　↗</button><p id="msg"></p><small>最近收录</small><main></main>
+<script>
+const $=s=>document.querySelector(s), token=$('#token'),memo=$('#memo'),msg=$('#msg'),save=$('#save')
+let file,device,key=new URLSearchParams(location.search).get('share'),busy=false
+token.value=localStorage.token||''
+$('#settings').open=!token.value
+$('#connect').onclick=()=>{localStorage.token=token.value.trim();$('#settings').open=false;recent()}
+async function api(url,opts={}){
+ const r=await fetch(url,{...opts,headers:{Authorization:'Bearer '+localStorage.token,...opts.headers}})
+ if(!r.ok)throw Error(r.status===401?'请检查 Token':'请求失败 '+r.status+'，图片请用 JPEG、PNG 或 WebP')
+ return r
+}
+async function recent(){
+ try{
+ const list=await (await api('/notes?limit=12')).json()
+ const main=$('main');main.replaceChildren()
+ for(const n of list){
+ let a=document.createElement('article'),t=document.createElement('time')
+ t.textContent=new Date(n.created_at).toLocaleString()
+ a.append(t,'\n'+n.content);main.append(a)
+ if(n.thumb_path){let i=new Image();i.src=URL.createObjectURL(await(await api('/assets/'+n.thumb_path)).blob());i.onload=()=>URL.revokeObjectURL(i.src);a.append(i)}
+ }
+ }catch(e){msg.textContent=e.message}
+}
+async function submit(){
+ if(busy||(!file&&!memo.value.trim()))return
+ busy=true;save.disabled=memo.disabled=$('#camera').disabled=$('#album').disabled=true
+ msg.textContent='正在收录…'
+ try{
+ let content=memo.value
+ if(file){
+ let body=new FormData();body.append('file',file);body.append('collect','1');body.append('content',content);body.append('source_device',device)
+ await api('/upload',{method:'POST',body})
+ }else await api('/notes',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({content,source_device:'mobile_screenshot',source_app:'手机分享'})})
+ msg.textContent='已拾入浮光';memo.value='';file=null;$('#pending').textContent='';save.textContent='记一句　↗'
+ if(key){await(await caches.open('shares')).delete(key);history.replaceState(null,'','/');key=null}
+ recent()
+ }catch(e){msg.textContent=e.message;save.textContent='重试收录'}
+ finally{busy=false;save.disabled=memo.disabled=$('#camera').disabled=$('#album').disabled=false}
+}
+save.onclick=submit
+for(const el of [$('#camera'),$('#album')])el.onchange=()=>{if(el.files.length){file=el.files[0];el.value='';device=el.id==='camera'?'mobile_camera':'mobile_screenshot';$('#pending').textContent=file.name;submit()}}
+if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js')
+async function init(){
+ if(key?.startsWith('/pending/')){
+ let r=await(await caches.open('shares')).match(key)
+ if(r){let f=await r.formData();file=f.get('file');device='mobile_screenshot';memo.value=[...new Set(['title','text','url'].map(k=>f.get(k)).filter(Boolean))].join('\n');$('#pending').textContent=file?.name||'';return submit()}
+ }
+ if(token.value)recent()
+}
+init()
+</script></html>

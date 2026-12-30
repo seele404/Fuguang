@@ -1,0 +1,138 @@
+export global Ink {
+ in-out property<bool> light;
+ out property<color> bg: light ? #f7f6f2 : #0f1115;
+ out property<color> panel: light ? #fffefa : #161920;
+ out property<color> fg: light ? #232a2b : #ebece9;
+ out property<color> dim: light ? #686e70 : #969eac;
+ out property<color> line: light ? #17222118 : #ffffff12;
+ out property<color> accent: light ? #356345 : #c6e3ba;
+}
+component Txt inherits Text { color: Ink.fg; font-size: 14px; vertical-alignment: center; overflow: elide; }
+component Btn inherits Rectangle {
+ in property<string> label;
+ in property<bool> active;
+ callback hit();
+ min-height: 32px; min-width: 32px;
+ border-radius: 8px;
+ background: active ? Ink.accent.transparentize(0.88) : touch.has-hover ? Ink.line : transparent;
+ animate background { duration: 135ms; }
+ Txt {text:root.label; horizontal-alignment:center;color: root.active || touch.has-hover ? Ink.accent : Ink.dim;}
+ touch:=TouchArea{mouse-cursor:pointer;clicked=>{root.hit()}}
+}
+component Field inherits Rectangle{
+ in-out property<string> value;
+ in property<string> hint;
+ in property<bool> secret;
+ callback edit(string);callback enter();
+ forward-focus: i;
+ min-height:36px; border-radius:9px; border-width:1px;border-color:i.has-focus ? Ink.accent : Ink.line;
+ if value=="": Txt{x:12px;width:parent.width - 24px;text:root.hint;color:Ink.dim;}
+ i:=TextInput{x:12px;width:parent.width - 24px;height:parent.height; text<=>root.value;color:Ink.fg;single-line:true;vertical-alignment:center; font-size:14px;
+ input-type:root.secret ? password : text;
+ edited=>{root.edit(self.text)}accepted=>{root.enter()}}
+}
+export struct Row { key:string, body:string, meta:string, tags:string, comment:string, pic:image, has:bool, archived:bool }
+export component Quick inherits Window {
+ no-frame:true;always-on-top:true;width:590px;height:212px;background:Ink.panel;default-font-family:"Microsoft YaHei UI";
+ in-out property<string> body;in-out property<string> comment;in property<string> source;in property<image> pic;
+ callback finish(bool);
+ public function ready(){note.focus();}
+ forward-focus:note;
+ keys:=FocusScope{key-pressed(e)=>{if(e.text==Key.Escape){root.finish(false);return accept;}return reject;}
+ VerticalLayout{padding:22px;spacing:10px;
+ Txt{text:"浮光    /    "+root.source;color:Ink.accent;height:24px;}
+ HorizontalLayout{spacing:10px;
+ if root.pic.width>0:Image{source:root.pic;width:60px;image-fit:contain;}
+ Field{value<=>root.body;hint:"留下这一刻";enter=>{root.finish(true)}}}
+ note:=Field{value<=>root.comment;hint:"写下想法或 #标签";enter=>{root.finish(true)}}
+ Txt{text:"Esc   取消                                      Enter   拾入浮光";color:Ink.dim;height:22px;horizontal-alignment:right;}
+ }}
+}
+import { ScrollView } from "std-widgets.slint";
+export component Main inherits Window{
+ title:"浮光";no-frame:true;preferred-width:1040px;preferred-height:730px;min-width:830px;min-height:580px;background:Ink.bg;default-font-family:"Microsoft YaHei UI";
+ in property<[Row]> rows;
+ in property<[string]> labels;
+ in-out property<string> url;in-out property<string> token;in-out property<string> folder;in-out property<string> state;
+ in-out property<bool> light <=> Ink.light;
+ in-out property<string> query;in-out property<string> filter:"待复盘";in-out property<bool> review;
+ in-out property<image> large;in-out property<bool> zoom;
+ private property<bool> settings;private property<int> pos;
+ callback refresh();callback action(string,string,string,string);callback system(string);
+ callback persist();
+ public function select-page(p:string){settings=false;review=false;filter=p;pos=0;refresh();}
+ public function clamp-pos(){pos=max(0,min(pos,rows.length - 1));}
+ forward-focus:keys;
+ keys:=FocusScope{
+ key-pressed(e)=>{
+ if(e.text==Key.Escape){if(root.zoom){root.zoom=false;}else{root.review=false;root.settings=false;} return accept;}
+ if(root.review && root.rows.length>0){
+ if(e.text==Key.RightArrow){root.pos+=1;root.clamp-pos();return accept;}
+ if(e.text==Key.LeftArrow){root.pos=max(0,root.pos - 1);return accept;}
+ if(e.text=="e"||e.text=="d"){root.action(e.text,root.rows[root.pos].key,"","");return accept;}
+ if(e.text=="n"){thought.focus();return accept;}
+ }return reject;}
+ VerticalLayout{
+ HorizontalLayout{height:54px;padding-left:22px;padding-right:10px;spacing:4px;
+ Txt{text:"浮  光";font-size:18px;color:Ink.accent;width:90px;}
+ TouchArea{pointer-event(e)=>{if(e.kind==PointerEventKind.down){root.system("drag");}}}
+ Btn{width:48px;label:Ink.light?"夜":"昼";hit=>{Ink.light=!Ink.light;root.persist();}}
+ Btn{width:44px;label:"—";hit=>{root.system("min")}}
+ Btn{width:44px;label:"□";hit=>{root.system("max")}}
+ Btn{width:44px;label:"×";hit=>{root.system("hide")}}
+ }
+ HorizontalLayout{padding:18px;spacing:22px;
+ if !root.review:VerticalLayout{width:164px;spacing:6px;
+ for item in ["待复盘","全部","已归档"]:Btn{height:40px;label:item;active:root.filter==item&&!root.settings;hit=>{root.select-page(item)}}
+ Txt{text:"    来 源";height:44px;color:Ink.dim;font-size:12px;}
+ for item in ["桌面软件","手机拍照","手机截屏"]:Btn{height:34px;label:item;active:root.filter==item;hit=>{root.select-page(item)}}
+ Txt{text:"    标 签";height:40px;color:Ink.dim;font-size:12px;}
+ ScrollView{VerticalLayout{for t in root.labels:Btn{height:34px;label:"#"+t;active:root.filter=="#"+t;hit=>{root.select-page("#"+t)}}Rectangle{}}}
+ Btn{height:38px;label:"设置   ·   "+root.state;hit=>{root.settings=true;}}
+ }
+ if root.settings:VerticalLayout{padding:32px;spacing:16px;
+ Txt{text:"连接与备份";font-size:24px;height:56px;}
+ Txt{text:"服务器地址";height:24px;}Field{height:44px;value<=>root.url;hint:"http://127.0.0.1:8787";}
+ Txt{text:"Bearer Token";height:24px;}Field{height:44px;value<=>root.token;secret:true;}
+ Txt{text:"Markdown 自动备份目录";height:24px;}Field{height:44px;value<=>root.folder;hint:"本地或坚果云文件夹";}
+ Btn{height:42px;active:true;label:"保存并立即同步";hit=>{root.persist()}}
+ Txt{text:root.state;color:Ink.accent;}Rectangle{}
+ }
+ if !root.settings && !root.review:VerticalLayout{spacing:16px;
+ HorizontalLayout{height:44px;spacing:12px;
+ Field{value<=>root.query;hint:"搜索内容、来源或批注";edit(v)=>{root.refresh()}}
+ Btn{width:112px;active:true;label:"开始复盘   →";hit=>{root.query="";root.select-page("待复盘");root.review=true;keys.focus();}}}
+ if root.rows.length==0:Txt{text:"此刻清空，静待下一束光。";color:Ink.dim;horizontal-alignment:center;}
+ ScrollView{VerticalLayout{spacing:12px;
+ for row in root.rows:Rectangle{height:row.has?255px:200px; background:Ink.panel;border-radius:16px;border-width:1px;border-color:Ink.line;
+ VerticalLayout{padding:17px;spacing:9px;
+ HorizontalLayout{height:30px;
+ Txt{text:row.meta;color:Ink.dim;font-size:12px;}
+ for x in ["复制",row.archived?"恢复":"归档","删除"]:Btn{width:56px;label:x;hit=>{root.action(x,row.key,"","")}}}
+ HorizontalLayout{spacing:16px;
+ if row.has:Rectangle{width:166px;Image{source:row.pic;image-fit:contain;}TouchArea{clicked=>{root.action("image",row.key,"","")}}}
+ Txt{text:row.body;wrap:word-wrap;font-size:16px;}
+ }
+ HorizontalLayout{height:38px;spacing:8px;
+ c:=Field{value:row.comment;hint:"添加批注";enter=>{root.action("save",row.key,self.value,t.value)}}
+ t:=Field{width:170px;value:row.tags;hint:"#标签";enter=>{root.action("save",row.key,c.value,self.value)}}
+ Btn{width:50px;label:"保存";hit=>{root.action("save",row.key,c.value,t.value)}}}
+ }}
+ Rectangle{}
+ }}
+ }
+ }
+ }
+ // 复盘只展示当前条目，键盘焦点退出输入框后交回快捷键区域。
+ Rectangle{visible:root.review;x:parent.width * 0.09;y:parent.height * 0.10;width:82%;height:83%;background:Ink.panel;border-radius:24px;
+ VerticalLayout{padding:32px;spacing:16px;
+ HorizontalLayout{height:36px;Txt{text:root.rows.length>0?root.rows[root.pos].meta:"复盘完成";color:Ink.accent;}
+ Btn{width:90px;label:"退出  Esc";hit=>{root.review=false;}}}
+ if root.rows[root.pos].has:Rectangle{height:36%;Image{source:root.rows[root.pos].pic;image-fit:contain;}TouchArea{clicked=>{root.action("image",root.rows[root.pos].key,"","")}}}
+ ScrollView{VerticalLayout{Txt{text:root.rows[root.pos].body;wrap:word-wrap;font-size:22px;overflow:clip;}}}
+ thought:=Field{height:46px;value:root.rows[root.pos].comment;hint:"N    写下此刻的思考，回车保存";enter=>{root.action("save",root.rows[root.pos].key,self.value,root.rows[root.pos].tags);keys.focus();}}
+ Txt{height:32px;text:"←   "+(root.rows.length>0?root.pos+1:0)+" / "+root.rows.length+"   →                E   归档          D   删除";color:Ink.dim;horizontal-alignment:center;}
+ }}
+ if root.zoom:Rectangle{background:#090a0df5;Image{source:root.large;image-fit:contain;}TouchArea{clicked=>{root.zoom=false;}}}
+ }
+}
