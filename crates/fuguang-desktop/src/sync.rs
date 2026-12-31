@@ -14,6 +14,8 @@ pub struct Config {
     pub token: String,
     pub path: String,
     pub light: bool,
+    #[serde(default)]
+    pub theme: String,
     #[serde(default = "default_true")]
     pub include_old_review: bool,
 }
@@ -25,6 +27,7 @@ impl Default for Config {
             token: String::new(),
             path: String::new(),
             light: false,
+            theme: "夜墨白梅".into(),
             include_old_review: true,
         }
     }
@@ -325,7 +328,10 @@ fn cursor_migration_removes_raw_token_and_local_only_is_not_uploaded() -> Result
     db.0.execute("INSERT INTO cursors VALUES(?,?)", params![raw_key, 42])?;
     db.0.execute(
         "INSERT INTO cursors VALUES(?,?)",
-        params![format!("{raw_key}/abc.webp"), r#"{"image_path":"abc.webp"}"#],
+        params![
+            format!("{raw_key}/abc.webp"),
+            r#"{"image_path":"abc.webp"}"#
+        ],
     )?;
     migrate_legacy_cursor_keys(&db, raw_key, &hashed_key)?;
     let raw_left: i64 = db.0.query_row(

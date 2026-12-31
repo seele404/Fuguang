@@ -1,13 +1,44 @@
+// 主题名称稳定保存在本机，颜色只在这里定义。
 export global Ink {
- in-out property<bool> light;
- out property<color> bg: light ? #f7f6f2 : #0f1115;
- out property<color> panel: light ? #fffefa : #161920;
- out property<color> fg: light ? #232a2b : #ebece9;
- out property<color> dim: light ? #686e70 : #969eac;
- out property<color> line: light ? #17222118 : #ffffff12;
- out property<color> accent: light ? #356345 : #c6e3ba;
+ in-out property<string> theme: "夜墨白梅";
+ out property<bool> plum: theme=="夜墨白梅";
+ out property<bool> pink: theme=="晨纸海棠";
+ out property<bool> shade: theme=="窗外树影";
+ out property<bool> gold: theme=="秋夜银杏";
+ out property<bool> nature: plum || pink || shade || gold;
+ out property<bool> light: pink || shade || theme=="纯净浅色";
+ out property<color> bg: plum?#101413:pink?#fcf8f4:shade?#f8f7f3:gold?#101528:light?#f7f6f2:#0f1115;
+ out property<color> panel: plum?#191f1c:pink?#fffcfa:shade?#fffefa:gold?#191f36:light?#fffefa:#161920;
+ out property<color> rail: plum?#0e1211:pink?#f7efeb:shade?#eeeee8:gold?#0c1122:bg;
+ out property<color> fg: plum?#f0e9db:pink?#302b28:shade?#252a24:gold?#eef0fa:light?#232a2b:#ebece9;
+ out property<color> dim: plum?#abaea5:pink?#75635f:shade?#63685f:gold?#a8afc7:light?#63696b:#969eac;
+ out property<color> line: light?#352b241c:#ffffff17;
+ out property<color> accent: plum?#acccb3:pink?#934952:shade?#456037:gold?#f1ba65:light?#356345:#c6e3ba;
 }
 component Txt inherits Text { color: Ink.fg; font-size: 14px; vertical-alignment: center; overflow: elide; }
+component ThemePicker inherits Rectangle {
+ callback choose(string);
+ background: Ink.panel; border-radius:16px;border-color:Ink.line;border-width:1px;
+ VerticalLayout {padding:14px;spacing:5px;
+   Txt{height:30px;text:"  外观主题";color:Ink.dim;font-size:13px;}
+   for item in [
+   {name:"夜墨白梅",base:#101413,tint:#acccb3},
+   {name:"晨纸海棠",base:#fcf8f4,tint:#b86470},
+   {name:"窗外树影",base:#f8f7f3,tint:#456037},
+   {name:"秋夜银杏",base:#101528,tint:#f1ba65},
+   {name:"纯净深色",base:#0f1115,tint:#c6e3ba},
+   {name:"纯净浅色",base:#f7f6f2,tint:#356345}]:Rectangle{
+       height:40px;border-radius:9px;background:Ink.theme==item.name?Ink.accent.transparentize(0.86):pick.has-hover?Ink.line:transparent;
+       HorizontalLayout{padding-left:10px;spacing:13px;
+          Rectangle{width:32px;Rectangle{width:32px;height:24px;border-radius:6px;background:item.base;border-color:Ink.line;border-width:1px;
+            Rectangle{width:12px;height:12px;border-radius:6px;background:item.tint;}}}
+          Txt{text:item.name;}
+          Txt{width:50px;text:Ink.theme==item.name?"已选":"";font-size:12px;color:Ink.accent;}
+       }
+       pick:=TouchArea{mouse-cursor:pointer;clicked=>{root.choose(item.name)}}
+   }
+ }
+}
 component Btn inherits Rectangle {
  in property<string> label;
  in property<bool> active;
@@ -60,7 +91,11 @@ export component Main inherits Window{
  in-out property<string> hidden-apps;
  in-out property<bool> include-old-review: true;
  in-out property<bool> can-undo;
- in-out property<bool> light <=> Ink.light;
+ in-out property<string> theme <=> Ink.theme;
+ in property<image> art;
+ callback choose-theme(string);
+ private property<bool> choosing;
+ private property<bool> illustrated: Ink.nature && !review && !settings && query=="";
  in-out property<string> query;in-out property<string> filter:"待复盘";in-out property<bool> review;
  in-out property<bool> ignore-time;
  in-out property<bool> ignore-device;
@@ -125,9 +160,16 @@ export component Main inherits Window{
     reading=body; reading-meta=meta; keys.focus();
  }
  public function clamp-pos(){pos=max(0,min(pos,rows.length - 1));switching=false;}
+ if !root.review:Rectangle{x:0;y:0;width:194px;height:parent.height;background:Ink.rail;
+    Rectangle{x:parent.width - 1px;width:1px;background:Ink.line;}
+ }
+ // 只画在工具栏下方的右侧留白，图片本身不参与鼠标命中。
+ if root.illustrated:Image{source:root.art;width:min(320px,parent.width * 0.36);height:self.width / 3;
+    x:parent.width - self.width;y:54px;image-fit:contain;opacity:Ink.shade?0.48:Ink.pink?0.84:0.92;}
  forward-focus:keys;
  keys:=FocusScope{
  key-pressed(e)=>{
+ if(root.choosing){if(e.text==Key.Escape){root.choosing=false;}return accept;}
  if(e.text==Key.Escape){
     if(root.zoom){root.zoom=false;}
     else if(root.pack-open){root.pack-open=false;}
@@ -157,9 +199,11 @@ export component Main inherits Window{
  return reject;}
  VerticalLayout{
  HorizontalLayout{height:54px;padding-left:22px;padding-right:10px;spacing:4px;
- Txt{text:"浮  光";font-size:18px;color:Ink.accent;width:90px;}
+ Rectangle{width:24px;Rectangle{width:24px;height:24px;border-radius:12px;border-width:1.5px;border-color:Ink.accent;
+ Rectangle{x:16px;y:0;width:8px;height:8px;border-radius:4px;background:Ink.accent;}}}
+ Txt{text:"  浮光";font-size:21px;font-weight:600;color:Ink.fg;width:90px;}
  TouchArea{pointer-event(e)=>{if(e.kind==PointerEventKind.down && e.button==PointerEventButton.left){root.system("drag");}}}
- Btn{width:48px;label:Ink.light?"夜":"昼";hit=>{Ink.light=!Ink.light;root.persist();}}
+ Btn{width:116px;label:Ink.theme+"  ﹀";active:root.choosing;hit=>{keys.focus();root.choosing=true;}}
  Btn{width:44px;label:"—";hit=>{root.system("min")}}
  Btn{width:44px;label:"□";hit=>{root.system("max")}}
  Btn{width:44px;label:"×";hit=>{root.system("hide")}}
@@ -174,7 +218,7 @@ export component Main inherits Window{
  Btn{height:38px;active:root.settings;label:"设置   ·   "+root.state;hit=>{root.settings=true;}}
  }
  if root.settings:ScrollView{viewport-width:self.visible-width;VerticalLayout{padding:24px;spacing:14px;
- Txt{text:"连接与备份";font-size:24px;height:44px;}
+ HorizontalLayout{height:44px;Txt{text:"连接与备份";font-size:24px;}Btn{width:166px;active:true;label:"外观   ·   "+Ink.theme;hit=>{keys.focus();root.choosing=true;}}}
  Txt{text:"服务器地址";height:24px;}Field{height:44px;value<=>root.url;hint:"http://127.0.0.1:8787";}
  Txt{text:"Bearer Token";height:24px;}Field{height:44px;value<=>root.token;secret:true;}
  Txt{text:"Markdown 自动备份目录";height:24px;}Field{height:44px;value<=>root.folder;hint:"本地或坚果云文件夹";}
@@ -196,9 +240,15 @@ export component Main inherits Window{
  Rectangle{}
  }}
  if !root.settings && !root.review:VerticalLayout{spacing:12px;
- HorizontalLayout{height:44px;spacing:12px;
+ if root.illustrated:Txt{height:42px;font-size:26px;font-weight:600;text:root.filter=="全部"?"最近收录":root.filter;}
+ HorizontalLayout{height:42px;spacing:12px;
  Field{value<=>root.query;hint:"试试：上周 手机拍的 报错码";edit(v)=>{root.ignore-time=false;root.ignore-device=false;root.ignore-image=false;root.page=0;root.feed-y=0px;root.refresh()}}
- Btn{width:112px;active:true;label:"翻几条   →";hit=>{root.begin-review();}}}
+ Rectangle{width:112px;border-radius:10px;background:Ink.accent;
+   Txt{text:"翻几条   →";horizontal-alignment:center;color:Ink.light?#ffffff:Ink.bg;font-weight:600;}
+   TouchArea{mouse-cursor:pointer;clicked=>{root.begin-review();}}
+ }
+ if root.illustrated:Rectangle{width:306px;}
+ }
  if root.time-chip!="" || root.device-chip!="" || root.image-chip:HorizontalLayout{height:32px;spacing:8px;
      if root.time-chip!="":Btn{label:"时间: "+root.time-chip+"  ×";active:true;hit=>{root.ignore-time=true;root.page=0;root.refresh();}}
      if root.device-chip!="":Btn{label:"来源: "+root.device-chip+"  ×";active:true;hit=>{root.ignore-device=true;root.page=0;root.refresh();}}
@@ -380,6 +430,12 @@ export component Main inherits Window{
             }
         }
     }
+ }
+ if root.choosing:Rectangle{
+   width:parent.width;height:parent.height;
+   TouchArea{clicked=>{root.choosing=false;}}
+   ThemePicker{width:238px;height:328px;x:parent.width - self.width - 32px;y:52px;
+     choose(name)=>{root.choosing=false;root.choose-theme(name);}}
  }
  if root.zoom:Rectangle{background:#090a0df5;Image{width:parent.width;height:parent.height;source:root.large;image-fit:contain;}TouchArea{clicked=>{root.zoom=false;}}}
  }

@@ -21,6 +21,7 @@ slint::include_modules!();
 mod mcp;
 mod native;
 mod sync;
+mod theme;
 static WRITE: Mutex<()> = Mutex::new(());
 // 保存当前复盘快照中每条记录的 updated_at，用于并发修改保护。
 static REVIEW_VERSIONS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, i64>>> =
@@ -68,6 +69,7 @@ enum Job {
     Action(String, String, String, String),
     Save(Note),
     Discard(Note),
+    Appearance(sync::Config),
     Settings(sync::Config, String),
     Capture(bool, usize, String, String),
     ReviewShown(String),
@@ -103,7 +105,10 @@ fn store(db: &Db, mut n: Note) -> Result<()> {
 
 fn quick(n: Note, p: Option<Pixels>, s: Sender) -> Result<()> {
     let u = Quick::new()?;
-    CONFIG.with(|cfg| u.global::<Ink>().set_light(cfg.borrow().light));
+    CONFIG.with(|cfg| {
+        u.global::<Ink>()
+            .set_theme(theme::name(&cfg.borrow()).into())
+    });
     u.set_body(n.content.clone().into());
     u.set_source(format!("{}    {}", n.source_app, n.source_title).into());
     u.set_pic(picture(p));
@@ -160,8 +165,10 @@ fn worker(
     fs::create_dir_all(&dir)?;
     let db = Db::open(root.join("notes.sqlite"))?;
     let mut undo_stack: Vec<fuguang_core::review::ReviewUndo> = Vec::new();
-    let mut frozen_pack: Option<(fuguang_core::pack::FrozenPack, fuguang_core::pack::PackOptions)> =
-        None;
+    let mut frozen_pack: Option<(
+        fuguang_core::pack::FrozenPack,
+        fuguang_core::pack::PackOptions,
+    )> = None;
     let _ = wake.try_send(());
     for job in rx {
         let is_edit = matches!(job, Job::Capture(false, ..));
@@ -244,9 +251,7 @@ fn worker(
                     notify(&format!(
                         "已导出 {} 项到 {}",
                         pack.note_count,
-                        out.file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("packs")
+                        out.file_name().and_then(|s| s.to_str()).unwrap_or("packs")
                     ));
                     return Ok(());
                 }
@@ -312,8 +317,8 @@ fn worker(
                     let prev_deleted_at = current.deleted_at;
                     let undo = match kind.as_str() {
                         "snooze" => {
-                            let prev_snooze =
-                                db.snooze_note(&note_id, now() + fuguang_core::review::COOLDOWN_MS)?;
+                            let prev_snooze = db
+                                .snooze_note(&note_id, now() + fuguang_core::review::COOLDOWN_MS)?;
                             notify("7 天后再见");
                             fuguang_core::review::ReviewUndo {
                                 note_id: note_id.clone(),
@@ -427,14 +432,15 @@ fn worker(
                     }
                     return Ok(());
                 }
+                Job::Appearance(c) => {
+                    // 仅写入已确认配置的副本，不触发同步或保存表单草稿。
+                    theme::save(&root, &c)?;
+                    return Ok(());
+                }
                 Job::Settings(c, hidden_apps) => {
-                    let tmp = root.join("settings.tmp");
-                    fs::write(&tmp, serde_json::to_vec(&c)?)?;
-                    fs::rename(tmp, root.join("settings.json"))?;
-                    let apps: Vec<String> = hidden_apps
-                        .split_whitespace()
-                        .map(str::to_owned)
-                        .collect();
+                    theme::save(&root, &c)?;
+                    let apps: Vec<String> =
+                        hidden_apps.split_whitespace().map(str::to_owned).collect();
                     let _guard = WRITE.lock().unwrap();
                     db.set_hidden_title_apps(&apps)?;
                 }
@@ -540,7 +546,7 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
     let main = Main::new()?;
     CONFIG.with(|cfg| {
         let c = cfg.borrow();
-        main.set_light(c.light);
+        theme::apply(&main, theme::name(&c));
         main.set_include_old_review(c.include_old_review);
         main.set_url(c.url.as_str().into());
         main.set_token(c.token.as_str().into());
@@ -557,8 +563,7 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
             }
         }
     });
-    let seen_review: std::rc::Rc<RefCell<Vec<String>>> =
-        std::rc::Rc::new(RefCell::new(Vec::new()));
+    let seen_review: std::rc::Rc<RefCell<Vec<String>>> = std::rc::Rc::new(RefCell::new(Vec::new()));
     let w = main.as_weak();
     let r = reads.clone();
     let s = tx.clone();
@@ -717,13 +722,37 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
         _ => {}
     });
     let w = main.as_weak();
+    let theme_window = main.as_weak();
+    let theme_tx = tx.clone();
+    main.on_choose_theme(move |name| {
+        let Some(ui) = theme_window.upgrade() else {
+            return;
+        };
+        if !theme::valid(&name) {
+            return;
+        }
+        theme::apply(&ui, &name);
+        DRAFT.with(|d| {
+            if let Some(q) = d.borrow().as_ref() {
+                q.global::<Ink>().set_theme(name.clone())
+            }
+        });
+        let snapshot = CONFIG.with(|c| {
+            let mut cfg = c.borrow_mut();
+            cfg.theme = name.into();
+            cfg.light = ui.global::<Ink>().get_light();
+            cfg.clone()
+        });
+        let _ = theme_tx.send(Job::Appearance(snapshot));
+    });
     main.on_persist(move || {
         if let Some(u) = w.upgrade() {
             let cfg = sync::Config {
                 url: u.get_url().trim().into(),
                 token: u.get_token().trim().into(),
                 path: u.get_folder().trim().into(),
-                light: u.get_light(),
+                light: u.global::<Ink>().get_light(),
+                theme: u.get_theme().into(),
                 include_old_review: u.get_include_old_review(),
             };
             let hidden_apps: String = u.get_hidden_apps().into();
