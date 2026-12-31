@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::Path, time::SystemTime};
 
 pub mod crypto;
+pub mod review;
 pub mod search;
 pub use crypto::{sha256_hex, sync_cursor_key};
 

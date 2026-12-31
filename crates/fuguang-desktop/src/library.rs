@@ -129,35 +129,14 @@ impl Query {
             let rows = rows
                 .into_iter()
                 .map(|(hit, p)| {
-                    let n = hit.note;
-                    let has_title = !n.source_title.is_empty();
-                    let no_ocr_hint = n.image_path.is_some() && n.ocr_text.is_empty() && has_keywords;
+                    let no_ocr_hint =
+                        hit.note.image_path.is_some() && hit.note.ocr_text.is_empty() && has_keywords;
                     let reason = if has_keywords {
                         hit.match_reason
                     } else {
                         String::new()
                     };
-                    let meta = format_meta(&n);
-                    Row {
-                        key: n.id.into(),
-                        body: n.content.into(),
-                        meta: meta.into(),
-                        tags: n
-                            .tags
-                            .iter()
-                            .map(|t| format!("#{t}"))
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                            .into(),
-                        comment: n.reflection.into(),
-                        has: n.image_path.is_some(),
-                        pic: picture(p),
-                        archived: n.status == "archived",
-                        has_title,
-                        local_only: n.local_only,
-                        reason: reason.into(),
-                        no_ocr_hint,
-                    }
+                    row_from_note(hit.note, p, reason, no_ocr_hint)
                 })
                 .collect::<Vec<_>>();
             u.set_rows(ModelRc::new(VecModel::from(rows)));
@@ -171,6 +150,31 @@ impl Query {
             }
         });
         Ok(())
+    }
+}
+
+pub fn row_from_note(n: Note, p: Option<Pixels>, reason: String, no_ocr_hint: bool) -> Row {
+    let has_title = !n.source_title.is_empty();
+    let meta = format_meta(&n);
+    Row {
+        key: n.id.into(),
+        body: n.content.into(),
+        meta: meta.into(),
+        tags: n
+            .tags
+            .iter()
+            .map(|t| format!("#{t}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .into(),
+        comment: n.reflection.into(),
+        has: n.image_path.is_some(),
+        pic: picture(p),
+        archived: n.status == "archived",
+        has_title,
+        local_only: n.local_only,
+        reason: reason.into(),
+        no_ocr_hint,
     }
 }
 
@@ -213,6 +217,10 @@ pub fn format_meta(n: &Note) -> String {
 
 pub enum Read {
     List(Query),
+    ReviewDeck {
+        exclude_ids: Vec<String>,
+        include_old: bool,
+    },
     Preview(i32, String),
     Full(String),
     Nearby(String),
@@ -226,6 +234,36 @@ pub fn worker(root: PathBuf, rx: mpsc::Receiver<Read>) -> Result<()> {
         let res = (|| -> Result<()> {
             match request {
                 Read::List(q) => q.update(&db, &dir)?,
+                Read::ReviewDeck {
+                    exclude_ids,
+                    include_old,
+                } => {
+                    let deck = db.build_review_deck(now(), include_old, 5, &exclude_ids)?;
+                    // 记录当前轮次每个卡片的 updated_at 快照，供写入/撤销时检测并发修改。
+                    {
+                        let mut vers = REVIEW_VERSIONS.lock().unwrap();
+                        vers.clear();
+                        for n in &deck {
+                            vers.insert(n.id.clone(), n.updated_at);
+                        }
+                    }
+                    on_main(move |u| {
+                        if !u.window().is_visible() || !u.get_review() {
+                            return;
+                        }
+                        let rows: Vec<Row> = deck
+                            .into_iter()
+                            .map(|n| row_from_note(n, None, String::new(), false))
+                            .collect();
+                        let first_id = rows.first().map(|r| r.key.clone()).unwrap_or_default();
+                        u.set_rows(ModelRc::new(VecModel::from(rows)));
+                        u.set_pos(0);
+                        u.invoke_clamp_pos();
+                        if !first_id.is_empty() {
+                            u.invoke_preview(0);
+                        }
+                    });
+                }
                 Read::Preview(i, key) => {
                     let n = db.get(&key)?;
                     let p = pixels(&dir, n.thumb_path.as_ref());

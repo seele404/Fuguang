@@ -57,6 +57,8 @@ export component Main inherits Window{
  in property<[string]> labels;
  in-out property<string> url;in-out property<string> token;in-out property<string> folder;in-out property<string> state;
  in-out property<string> hidden-apps;
+ in-out property<bool> include-old-review: true;
+ in-out property<bool> can-undo;
  in-out property<bool> light <=> Ink.light;
  in-out property<string> query;in-out property<string> filter:"待复盘";in-out property<bool> review;
  in-out property<bool> ignore-time;
@@ -86,19 +88,22 @@ export component Main inherits Window{
  changed current-id => {
     thought.value = current.comment;
     detail.viewport-y = 0px;
+    if (review && !switching && current-id != "") {
+       review-action("shown", current-id);
+    }
  }
  changed pos => {
     if (review && !switching && pos >= 0 && pos < rows.length) { preview(pos); }
  }
  changed zoom => { if (!zoom) { large = empty-row.pic; } }
- callback refresh();callback action(string,string,string,string);callback system(string);
+ callback refresh();callback action(string,string,string,string);callback review-action(string,string);callback system(string);
  callback persist();
  public function select-page(p:string){
     settings=false; review=false; filter=p; pos=0; page=0; feed-y=0px; refresh();
  }
  function begin-review(){
-    switching=true; settings=false; review=true; query=""; filter="待复盘"; pos=0; page=0; feed-y=0px;
-    thought.value=current.comment; refresh(); preview(0); keys.focus();
+    switching=true; settings=false; review=true; pos=0; page=0; feed-y=0px;
+    thought.value=""; keys.focus(); review-action("open", "");
  }
  function end-review(){
     switching=true; review=false; page=0; feed-y=0px; keys.focus(); refresh();
@@ -120,12 +125,20 @@ export component Main inherits Window{
  }
  // 模态预览、文字输入与按住不放均不得误触删除或归档。
  if(root.zoom || root.nearby-open || root.reading!=""){return accept;}
- if(root.review && root.current-id!="" && !thought.editing && !e.modifiers.alt && !e.modifiers.control && !e.modifiers.meta){
-    if(e.text==Key.RightArrow){root.pos=min(root.rows.length - 1,root.pos+1);return accept;}
-    if(e.text==Key.LeftArrow){root.pos=max(0,root.pos - 1);return accept;}
-    if(e.repeat){return accept;}
-    if(e.text=="e"||e.text=="d"){root.action(e.text,root.current-id,"","");return accept;}
-    if(e.text=="n"){thought.focus();return accept;}
+ if(root.review && !thought.editing){
+    if(e.modifiers.control && (e.text=="z" || e.text=="Z") && !e.repeat){
+       root.review-action("undo","");
+       return accept;
+    }
+    if(root.current-id!="" && !e.modifiers.alt && !e.modifiers.control && !e.modifiers.meta){
+       if(e.text==Key.RightArrow){root.pos=min(root.rows.length - 1,root.pos+1);return accept;}
+       if(e.text==Key.LeftArrow){root.pos=max(0,root.pos - 1);return accept;}
+       if(e.repeat){return accept;}
+       if(e.text==" "){root.review-action("snooze",root.current-id);return accept;}
+       if(e.text=="e"){root.review-action("archive",root.current-id);return accept;}
+       if(e.text=="d"){root.review-action("delete",root.current-id);return accept;}
+       if(e.text=="n"){thought.focus();return accept;}
+    }
  }
  return reject;}
  VerticalLayout{
@@ -152,13 +165,17 @@ export component Main inherits Window{
  Txt{text:"Bearer Token";height:24px;}Field{height:44px;value<=>root.token;secret:true;}
  Txt{text:"Markdown 自动备份目录";height:24px;}Field{height:44px;value<=>root.folder;hint:"本地或坚果云文件夹";}
  Txt{text:"不记录窗口标题的应用（空格分隔，如 WeChat.exe Slack.exe）";height:24px;}Field{height:44px;value<=>root.hidden-apps;hint:"留空则记录全部应用标题";}
+ HorizontalLayout{height:38px;spacing:10px;
+    Btn{width:240px;active:root.include-old-review;label:root.include-old-review?"翻几条包含 14 天前旧项：开":"翻几条包含 14 天前旧项：关";hit=>{root.include-old-review=!root.include-old-review;root.persist();}}
+    Rectangle{}
+ }
  Btn{height:42px;active:true;label:"保存并立即同步";hit=>{root.persist()}}
  Txt{text:root.state;color:Ink.accent;}Rectangle{}
  }
  if !root.settings && !root.review:VerticalLayout{spacing:12px;
  HorizontalLayout{height:44px;spacing:12px;
  Field{value<=>root.query;hint:"试试：上周 手机拍的 报错码";edit(v)=>{root.ignore-time=false;root.ignore-device=false;root.ignore-image=false;root.page=0;root.feed-y=0px;root.refresh()}}
- Btn{width:112px;active:true;label:"开始复盘   →";hit=>{root.begin-review();}}}
+ Btn{width:112px;active:true;label:"翻几条   →";hit=>{root.begin-review();}}}
  if root.time-chip!="" || root.device-chip!="" || root.image-chip:HorizontalLayout{height:32px;spacing:8px;
      if root.time-chip!="":Btn{label:"时间: "+root.time-chip+"  ×";active:true;hit=>{root.ignore-time=true;root.page=0;root.refresh();}}
      if root.device-chip!="":Btn{label:"来源: "+root.device-chip+"  ×";active:true;hit=>{root.ignore-device=true;root.page=0;root.refresh();}}
@@ -218,15 +235,37 @@ export component Main inherits Window{
  }
  }
  }
- // 复盘只展示当前条目，键盘焦点退出输入框后交回快捷键区域。
+ // 复盘只展示有限快照，键盘焦点退出输入框后交回快捷键区域。
  Rectangle{visible:root.review;x:parent.width * 0.09;y:parent.height * 0.10;width:82%;height:83%;background:Ink.panel;border-radius:24px;
  VerticalLayout{padding:32px;spacing:16px;
- HorizontalLayout{height:36px;Txt{text:root.switching?"正在整理…":root.current-id!=""?root.current.meta:"复盘完成";color:Ink.accent;}
+ HorizontalLayout{height:36px;Txt{text:root.switching?"正在整理…":root.current-id!=""?root.current.meta:"就到这里";color:Ink.accent;}
  Btn{width:90px;label:"退出  Esc";hit=>{root.end-review();}}}
  if root.review && root.current.has:Rectangle{height:36%;Image{width:parent.width;height:parent.height;source:root.review-pic;image-fit:contain;}TouchArea{mouse-cursor:pointer;clicked=>{root.action("image",root.current-id,"","")}}}
- detail:=ScrollView{viewport-width:self.visible-width;VerticalLayout{padding-right:14px;Txt{text:root.switching?"":root.current-id==""?"待复盘列表已经清空":root.current.body;wrap:word-wrap;font-size:22px;overflow:clip;}}}
+ if !root.switching && root.current-id=="":VerticalLayout{spacing:12px;
+    Rectangle{}
+    Txt{text:"就到这里";font-size:24px;horizontal-alignment:center;height:36px;}
+    Txt{text:"没有需要立即处理的欠账。";color:Ink.dim;horizontal-alignment:center;height:28px;}
+    HorizontalLayout{height:38px;spacing:12px;
+        Rectangle{}
+        Btn{width:110px;active:true;label:"再翻几条";hit=>{root.switching=true;root.review-action("more","");}}
+        Btn{width:100px;label:"回到列表";hit=>{root.end-review();}}
+        if root.can-undo:Btn{width:110px;label:"撤销  Ctrl+Z";hit=>{root.review-action("undo","");}}
+        Rectangle{}
+    }
+    Rectangle{}
+ }
+ detail:=ScrollView{visible:root.switching || root.current-id!="";viewport-width:self.visible-width;VerticalLayout{padding-right:14px;Txt{text:root.switching?"":root.current.body;wrap:word-wrap;font-size:22px;overflow:clip;}}}
  thought:=Field{visible:root.current-id!="";height:46px;value:root.current.comment;hint:"N    写下此刻的思考，回车保存";enter=>{if(root.current-id!=""){root.action("save",root.current-id,self.value,root.current.tags);}keys.focus();}}
- Txt{height:32px;text:"←   "+(root.rows.length>0?root.pos+1:0)+" / "+root.rows.length+"   →                E   归档          D   删除";color:Ink.dim;horizontal-alignment:center;}
+ if root.current-id!="":HorizontalLayout{height:36px;spacing:8px;
+    Btn{width:84px;label:"← 上一条";hit=>{root.pos=max(0,root.pos - 1);keys.focus();}}
+    Txt{width:64px;text:(root.pos+1)+" / "+root.rows.length;horizontal-alignment:center;color:Ink.dim;}
+    Btn{width:84px;label:"下一条 →";hit=>{root.pos=min(root.rows.length - 1,root.pos+1);keys.focus();}}
+    Rectangle{}
+    Btn{width:110px;label:"Space  再见";hit=>{root.review-action("snooze",root.current-id);keys.focus();}}
+    Btn{width:82px;label:"E  留存";hit=>{root.review-action("archive",root.current-id);keys.focus();}}
+    Btn{width:82px;label:"D  移除";hit=>{root.review-action("delete",root.current-id);keys.focus();}}
+    if root.can-undo:Btn{width:104px;label:"Ctrl+Z 撤销";hit=>{root.review-action("undo","");keys.focus();}}
+ }
  }}
  // 展开长正文时独立滚动，关闭后保留原列表位置。
  if root.reading!="":Rectangle{

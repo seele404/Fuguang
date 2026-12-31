@@ -3,13 +3,31 @@ use anyhow::{ensure, Context};
 use reqwest::blocking::{multipart, Client};
 use serde::{Deserialize, Serialize};
 
-#[derive(Default, Serialize, Deserialize, Clone)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Config {
     pub url: String,
     pub token: String,
     pub path: String,
     pub light: bool,
+    #[serde(default = "default_true")]
+    pub include_old_review: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            token: String::new(),
+            path: String::new(),
+            light: false,
+            include_old_review: true,
+        }
+    }
 }
 pub fn config(root: &Path) -> Config {
     fs::read(root.join("settings.json"))

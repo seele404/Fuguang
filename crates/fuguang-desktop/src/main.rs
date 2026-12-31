@@ -21,6 +21,9 @@ slint::include_modules!();
 mod native;
 mod sync;
 static WRITE: Mutex<()> = Mutex::new(());
+// 保存当前复盘快照中每条记录的 updated_at，用于并发修改保护。
+static REVIEW_VERSIONS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, i64>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 type Pixels = SharedPixelBuffer<Rgba8Pixel>;
 fn pixels(dir: &Path, p: Option<&String>) -> Option<Pixels> {
     let img = image::open(dir.join(p?)).ok()?.to_rgba8();
@@ -63,6 +66,14 @@ enum Job {
     Discard(Note),
     Settings(sync::Config, String),
     Capture(bool, usize, String, String),
+    ReviewShown(String),
+    ReviewReset,
+    ReviewAction {
+        kind: String,
+        note_id: String,
+        pos: i32,
+    },
+    ReviewUndo,
 }
 fn notify(s: &str) {
     let t = s.to_owned();
@@ -136,11 +147,151 @@ fn worker(
     let dir = root.join("assets");
     fs::create_dir_all(&dir)?;
     let db = Db::open(root.join("notes.sqlite"))?;
+    let mut undo_stack: Vec<fuguang_core::review::ReviewUndo> = Vec::new();
     let _ = wake.try_send(());
     for job in rx {
         let is_edit = matches!(job, Job::Capture(false, ..));
         let result = (|| -> Result<()> {
             match job {
+                Job::ReviewReset => {
+                    undo_stack.clear();
+                    on_main(|u| u.set_can_undo(false));
+                    return Ok(());
+                }
+                Job::ReviewShown(note_id) => {
+                    let _guard = WRITE.lock().unwrap();
+                    let _ = db.mark_review_shown(&note_id, now());
+                    return Ok(());
+                }
+                Job::ReviewAction { kind, note_id, pos } => {
+                    let _guard = WRITE.lock().unwrap();
+                    let expected = REVIEW_VERSIONS.lock().unwrap().get(&note_id).copied();
+                    let current = db.get(&note_id)?;
+                    if let Some(exp) = expected {
+                        if current.updated_at != exp {
+                            notify("该条已被其他设备更新，已跳过操作");
+                            return Ok(());
+                        }
+                    }
+                    let prev_status = current.status.clone();
+                    let prev_deleted_at = current.deleted_at;
+                    let undo = match kind.as_str() {
+                        "snooze" => {
+                            let prev_snooze =
+                                db.snooze_note(&note_id, now() + fuguang_core::review::COOLDOWN_MS)?;
+                            notify("7 天后再见");
+                            fuguang_core::review::ReviewUndo {
+                                note_id: note_id.clone(),
+                                expected_updated_at: current.updated_at,
+                                prev_status,
+                                prev_deleted_at,
+                                prev_snooze_until: prev_snooze,
+                                note_changed: false,
+                                prev_pos: pos.max(0) as usize,
+                            }
+                        }
+                        "archive" | "e" => {
+                            let prev_snooze = db.get_snooze_until(&note_id)?;
+                            let mut n = current;
+                            n.status = "archived".into();
+                            let saved = db.save(n, true, false)?;
+                            fuguang_core::review::ReviewUndo {
+                                note_id: note_id.clone(),
+                                expected_updated_at: saved.updated_at,
+                                prev_status,
+                                prev_deleted_at,
+                                prev_snooze_until: prev_snooze,
+                                note_changed: true,
+                                prev_pos: pos.max(0) as usize,
+                            }
+                        }
+                        "delete" | "d" => {
+                            let prev_snooze = db.get_snooze_until(&note_id)?;
+                            let mut n = current;
+                            n.deleted_at = Some(now());
+                            let saved = db.save(n, true, false)?;
+                            fuguang_core::review::ReviewUndo {
+                                note_id: note_id.clone(),
+                                expected_updated_at: saved.updated_at,
+                                prev_status,
+                                prev_deleted_at,
+                                prev_snooze_until: prev_snooze,
+                                note_changed: true,
+                                prev_pos: pos.max(0) as usize,
+                            }
+                        }
+                        _ => return Ok(()),
+                    };
+                    REVIEW_VERSIONS.lock().unwrap().remove(&note_id);
+                    undo_stack.push(undo);
+                    let can_undo = !undo_stack.is_empty();
+                    let _ = wake.try_send(());
+                    on_main(move |u| {
+                        u.set_can_undo(can_undo);
+                        if !u.get_review() {
+                            return;
+                        }
+                        let model = u.get_rows();
+                        let mut kept = Vec::new();
+                        for i in 0..model.row_count() {
+                            if let Some(r) = model.row_data(i) {
+                                if r.key != note_id.as_str() {
+                                    kept.push(r);
+                                }
+                            }
+                        }
+                        let has_rows = !kept.is_empty();
+                        u.set_rows(ModelRc::new(VecModel::from(kept)));
+                        u.invoke_clamp_pos();
+                        if has_rows {
+                            u.invoke_preview(u.get_pos());
+                        }
+                    });
+                    return Ok(());
+                }
+                Job::ReviewUndo => {
+                    let Some(undo) = undo_stack.pop() else {
+                        on_main(|u| u.set_can_undo(false));
+                        return Ok(());
+                    };
+                    let can_undo = !undo_stack.is_empty();
+                    let _guard = WRITE.lock().unwrap();
+                    if db.undo_review_action(&undo)? {
+                        let restored = db.get(&undo.note_id)?;
+                        REVIEW_VERSIONS
+                            .lock()
+                            .unwrap()
+                            .insert(restored.id.clone(), restored.updated_at);
+                        let insert_pos = undo.prev_pos;
+                        let _ = wake.try_send(());
+                        on_main(move |u| {
+                            u.set_can_undo(can_undo);
+                            if !u.get_review() {
+                                return;
+                            }
+                            let row = library::row_from_note(restored, None, String::new(), false);
+                            let model = u.get_rows();
+                            let mut items = Vec::new();
+                            for i in 0..model.row_count() {
+                                if let Some(r) = model.row_data(i) {
+                                    if r.key != row.key {
+                                        items.push(r);
+                                    }
+                                }
+                            }
+                            let idx = insert_pos.min(items.len());
+                            items.insert(idx, row);
+                            u.set_rows(ModelRc::new(VecModel::from(items)));
+                            u.set_pos(idx as i32);
+                            u.invoke_clamp_pos();
+                            u.invoke_preview(idx as i32);
+                        });
+                    } else {
+                        on_main(move |u| u.set_can_undo(can_undo));
+                        notify("记录已在其他端更新，无法自动撤销");
+                    }
+                    return Ok(());
+                }
                 Job::Settings(c, hidden_apps) => {
                     let tmp = root.join("settings.tmp");
                     fs::write(&tmp, serde_json::to_vec(&c)?)?;
@@ -222,10 +373,23 @@ fn worker(
                         }
                         db.save(n, true, false)?;
                     }
+                    if a == "save" {
+                        if let Ok(updated) = db.get(&k) {
+                            REVIEW_VERSIONS
+                                .lock()
+                                .unwrap()
+                                .insert(updated.id, updated.updated_at);
+                        }
+                    }
                 }
             }
             let _ = wake.try_send(());
-            on_main(|u| u.invoke_refresh());
+            on_main(|u| {
+                // 复盘模式下冻结快照，避免保存批注或后台同步刷掉当前卡片顺序。
+                if !u.get_review() {
+                    u.invoke_refresh();
+                }
+            });
             Ok(())
         })();
         if let Err(e) = result {
@@ -242,6 +406,7 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
     CONFIG.with(|cfg| {
         let c = cfg.borrow();
         main.set_light(c.light);
+        main.set_include_old_review(c.include_old_review);
         main.set_url(c.url.as_str().into());
         main.set_token(c.token.as_str().into());
         main.set_folder(c.path.as_str().into());
@@ -251,9 +416,59 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
     let r = reads.clone();
     main.on_refresh(move || {
         if let Some(u) = w.upgrade() {
-            if u.window().is_visible() {
+            // 复盘模式由冻结快照管理，不接收常规列表刷新。
+            if u.window().is_visible() && !u.get_review() {
                 let _ = r.send(Read::List(Query::from(&u)));
             }
+        }
+    });
+    let seen_review: std::rc::Rc<RefCell<Vec<String>>> =
+        std::rc::Rc::new(RefCell::new(Vec::new()));
+    let w = main.as_weak();
+    let r = reads.clone();
+    let s = tx.clone();
+    main.on_review_action(move |kind, key| {
+        let Some(u) = w.upgrade() else { return };
+        match kind.as_str() {
+            "open" => {
+                seen_review.borrow_mut().clear();
+                let _ = s.send(Job::ReviewReset);
+                let _ = r.send(Read::ReviewDeck {
+                    exclude_ids: vec![],
+                    include_old: u.get_include_old_review(),
+                });
+            }
+            "more" => {
+                let exclude = seen_review.borrow().clone();
+                let _ = r.send(Read::ReviewDeck {
+                    exclude_ids: exclude,
+                    include_old: u.get_include_old_review(),
+                });
+            }
+            "shown" => {
+                let id: String = key.into();
+                if !id.is_empty() {
+                    let mut seen = seen_review.borrow_mut();
+                    if !seen.contains(&id) {
+                        seen.push(id.clone());
+                        let _ = s.send(Job::ReviewShown(id));
+                    }
+                }
+            }
+            "undo" => {
+                let _ = s.send(Job::ReviewUndo);
+            }
+            "snooze" | "archive" | "delete" | "e" | "d" => {
+                let id: String = key.into();
+                if !id.is_empty() {
+                    let _ = s.send(Job::ReviewAction {
+                        kind: kind.into(),
+                        note_id: id,
+                        pos: u.get_pos(),
+                    });
+                }
+            }
+            _ => {}
         }
     });
     let w = main.as_weak();
@@ -285,6 +500,7 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
                 token: u.get_token().trim().into(),
                 path: u.get_folder().trim().into(),
                 light: u.get_light(),
+                include_old_review: u.get_include_old_review(),
             };
             let hidden_apps: String = u.get_hidden_apps().into();
             CONFIG.with(|c| c.replace(cfg.clone()));
