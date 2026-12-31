@@ -155,6 +155,7 @@ impl Query {
 
 pub fn row_from_note(n: Note, p: Option<Pixels>, reason: String, no_ocr_hint: bool) -> Row {
     let has_title = !n.source_title.is_empty();
+    let selected = SELECTED_IDS.lock().unwrap().contains(&n.id);
     let meta = format_meta(&n);
     Row {
         key: n.id.into(),
@@ -175,6 +176,7 @@ pub fn row_from_note(n: Note, p: Option<Pixels>, reason: String, no_ocr_hint: bo
         local_only: n.local_only,
         reason: reason.into(),
         no_ocr_hint,
+        selected,
     }
 }
 

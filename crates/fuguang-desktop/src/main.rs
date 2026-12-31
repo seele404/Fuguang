@@ -24,6 +24,9 @@ static WRITE: Mutex<()> = Mutex::new(());
 // 保存当前复盘快照中每条记录的 updated_at，用于并发修改保护。
 static REVIEW_VERSIONS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, i64>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+// 保存用户明确多选的条目 ID，用于生成静态资料包或 MCP 授权范围。
+static SELECTED_IDS: std::sync::LazyLock<Mutex<Vec<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
 type Pixels = SharedPixelBuffer<Rgba8Pixel>;
 fn pixels(dir: &Path, p: Option<&String>) -> Option<Pixels> {
     let img = image::open(dir.join(p?)).ok()?.to_rgba8();
@@ -74,6 +77,9 @@ enum Job {
         pos: i32,
     },
     ReviewUndo,
+    PackPreview(fuguang_core::pack::PackOptions),
+    PackCopy,
+    PackExport,
 }
 fn notify(s: &str) {
     let t = s.to_owned();
@@ -148,11 +154,96 @@ fn worker(
     fs::create_dir_all(&dir)?;
     let db = Db::open(root.join("notes.sqlite"))?;
     let mut undo_stack: Vec<fuguang_core::review::ReviewUndo> = Vec::new();
+    let mut frozen_pack: Option<(fuguang_core::pack::FrozenPack, fuguang_core::pack::PackOptions)> =
+        None;
     let _ = wake.try_send(());
     for job in rx {
         let is_edit = matches!(job, Job::Capture(false, ..));
         let result = (|| -> Result<()> {
             match job {
+                Job::PackPreview(opts) => {
+                    let ids = SELECTED_IDS.lock().unwrap().clone();
+                    let pack = db.build_frozen_pack(&ids, &opts)?;
+                    let stats = format!(
+                        "共 {} 项 · 略去: {}{}{}{}",
+                        pack.note_count,
+                        if pack.omitted_fields.is_empty() {
+                            "无".to_owned()
+                        } else {
+                            pack.omitted_fields.join("、")
+                        },
+                        if pack.truncated_count > 0 {
+                            format!(" · 截断 {} 处", pack.truncated_count)
+                        } else {
+                            String::new()
+                        },
+                        if pack.image_omitted_count > 0 {
+                            format!(" · 未附图片 {} 张", pack.image_omitted_count)
+                        } else {
+                            String::new()
+                        },
+                        if pack.skipped_local_only > 0 {
+                            format!(" · 跳过仅本机 {} 项", pack.skipped_local_only)
+                        } else {
+                            String::new()
+                        }
+                    );
+                    let preview = pack.markdown.clone();
+                    frozen_pack = Some((pack, opts));
+                    on_main(move |u| {
+                        u.set_pack_stats(stats.into());
+                        u.set_pack_preview(preview.into());
+                    });
+                    return Ok(());
+                }
+                Job::PackCopy => {
+                    let Some((pack, opts)) = frozen_pack.clone() else {
+                        notify("请先生成预览");
+                        return Ok(());
+                    };
+                    if !db.verify_frozen_pack(&pack)? {
+                        let ids = SELECTED_IDS.lock().unwrap().clone();
+                        let refreshed = db.build_frozen_pack(&ids, &opts)?;
+                        let preview = refreshed.markdown.clone();
+                        frozen_pack = Some((refreshed, opts));
+                        on_main(move |u| u.set_pack_preview(preview.into()));
+                        notify("原件已变化，请重新核对预览");
+                        return Ok(());
+                    }
+                    arboard::Clipboard::new()?.set_text(&pack.markdown)?;
+                    notify(&format!("已复制资料包（{} 项）", pack.note_count));
+                    return Ok(());
+                }
+                Job::PackExport => {
+                    let Some((pack, opts)) = frozen_pack.clone() else {
+                        notify("请先生成预览");
+                        return Ok(());
+                    };
+                    if !db.verify_frozen_pack(&pack)? {
+                        let ids = SELECTED_IDS.lock().unwrap().clone();
+                        let refreshed = db.build_frozen_pack(&ids, &opts)?;
+                        let preview = refreshed.markdown.clone();
+                        frozen_pack = Some((refreshed, opts));
+                        on_main(move |u| u.set_pack_preview(preview.into()));
+                        notify("原件已变化，请重新核对预览");
+                        return Ok(());
+                    }
+                    let cfg = sync::config(&root);
+                    let base = if cfg.path.trim().is_empty() {
+                        root.join("packs")
+                    } else {
+                        PathBuf::from(cfg.path.trim()).join("packs")
+                    };
+                    let out = fuguang_core::pack::export_frozen_pack(&pack, &base)?;
+                    notify(&format!(
+                        "已导出 {} 项到 {}",
+                        pack.note_count,
+                        out.file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("packs")
+                    ));
+                    return Ok(());
+                }
                 Job::ReviewReset => {
                     undo_stack.clear();
                     on_main(|u| u.set_can_undo(false));
@@ -483,13 +574,85 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
     });
     let s = tx.clone();
     let r = reads.clone();
+    let w = main.as_weak();
     main.on_action(move |a, k, c, t| {
         if a == "image" {
             let _ = r.send(Read::Full(k.into()));
         } else if a == "nearby" {
             let _ = r.send(Read::Nearby(k.into()));
+        } else if a == "select" {
+            let id: String = k.into();
+            let (count, now_selected) = {
+                let mut sel = SELECTED_IDS.lock().unwrap();
+                if let Some(pos) = sel.iter().position(|x| x == &id) {
+                    sel.remove(pos);
+                    (sel.len(), false)
+                } else {
+                    sel.push(id.clone());
+                    (sel.len(), true)
+                }
+            };
+            if let Some(u) = w.upgrade() {
+                u.set_selected_count(count as i32);
+                let model = u.get_rows();
+                for i in 0..model.row_count() {
+                    if let Some(mut row) = model.row_data(i) {
+                        if row.key == id.as_str() {
+                            row.selected = now_selected;
+                            model.set_row_data(i, row);
+                        }
+                    }
+                }
+            }
         } else {
             let _ = s.send(Job::Action(a.into(), k.into(), c.into(), t.into()));
+        }
+    });
+    let s = tx.clone();
+    let w = main.as_weak();
+    main.on_pack_action(move |a| {
+        let Some(u) = w.upgrade() else { return };
+        match a.as_str() {
+            "preview" => {
+                let mode = match u.get_pack_mode().as_str() {
+                    "compare" => fuguang_core::pack::PackMode::Compare,
+                    "evidence" => {
+                        fuguang_core::pack::PackMode::Evidence(u.get_pack_question().into())
+                    }
+                    _ => fuguang_core::pack::PackMode::Catalog,
+                };
+                let opts = fuguang_core::pack::PackOptions {
+                    mode,
+                    include_reflection: u.get_pack_reflection(),
+                    include_source: u.get_pack_source(),
+                    include_time: u.get_pack_time(),
+                    include_url: u.get_pack_url(),
+                    include_images: u.get_pack_images(),
+                    max_chars_per_note: 2000,
+                };
+                let _ = s.send(Job::PackPreview(opts));
+            }
+            "copy" => {
+                let _ = s.send(Job::PackCopy);
+            }
+            "export" => {
+                let _ = s.send(Job::PackExport);
+            }
+            "clear" => {
+                SELECTED_IDS.lock().unwrap().clear();
+                u.set_selected_count(0);
+                u.set_pack_open(false);
+                let model = u.get_rows();
+                for i in 0..model.row_count() {
+                    if let Some(mut row) = model.row_data(i) {
+                        if row.selected {
+                            row.selected = false;
+                            model.set_row_data(i, row);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     });
     let w = main.as_weak();
@@ -531,6 +694,7 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
         slint::CloseRequestResponse::HideWindow
     });
     main.show()?;
+    main.set_selected_count(SELECTED_IDS.lock().unwrap().len() as i32);
     let _ = reads.send(Read::PrivacyRules);
     main.invoke_refresh();
     WINDOW.with(|cell| cell.replace(Some(main)));
