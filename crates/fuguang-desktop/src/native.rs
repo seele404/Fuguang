@@ -165,6 +165,38 @@ unsafe fn open(h: HWND) -> bool {
     }
     false
 }
+// 终端里没有选区时 Ctrl+C 会中断当前命令。仅取用户已复制的文字或截图。
+fn terminal(app: &str, class: &str) -> bool {
+    matches!(
+        class.to_ascii_lowercase().as_str(),
+        "consolewindowclass" | "cascadia_hosting_window_class" | "mintty" | "putty"
+    ) || matches!(
+        app.to_ascii_lowercase().as_str(),
+        "windowsterminal.exe"
+            | "windowsterminalpreview.exe"
+            | "conhost.exe"
+            | "openconsole.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "mintty.exe"
+            | "putty.exe"
+            | "conemu.exe"
+            | "conemu64.exe"
+            | "wezterm-gui.exe"
+            | "alacritty.exe"
+            | "xshell.exe"
+            | "mobaxterm.exe"
+            | "tabby.exe"
+    )
+}
+
+fn window_class(target: usize) -> String {
+    let mut name = [0u16; 256];
+    let len = unsafe { GetClassNameW(target as HWND, name.as_mut_ptr(), name.len() as i32) };
+    String::from_utf16_lossy(&name[..len as usize])
+}
+
 unsafe fn selection(target: usize, clip: &mut arboard::Clipboard) -> Option<String> {
     for _ in 0..50 {
         if GetAsyncKeyState(VK_MENU as i32) >= 0 {
@@ -218,7 +250,12 @@ unsafe fn selection(target: usize, clip: &mut arboard::Clipboard) -> Option<Stri
     let safe = CountClipboardFormats() == 0 || !saved.is_empty();
     CloseClipboard();
     let mut text = None;
-    if safe && GetForegroundWindow() as usize == target {
+    // 备份期间如果剪贴板或前台已经变化，就不再发出组合键。
+    if safe
+        && GetForegroundWindow() as usize == target
+        && GetClipboardSequenceNumber() == before
+        && GetAsyncKeyState(VK_MENU as i32) >= 0
+    {
         for (key, flags) in [
             (VK_CONTROL, 0),
             (VK_C, 0),
@@ -261,7 +298,20 @@ unsafe fn selection(target: usize, clip: &mut arboard::Clipboard) -> Option<Stri
 }
 pub fn capture(target: usize, mut n: Note, dir: &Path) -> Result<Note> {
     let mut clip = arboard::Clipboard::new()?;
-    if let Some(t) = unsafe { selection(target, &mut clip) } {
+    // 排队时切换窗口不能将新窗口的内容错误归入原来的来源。
+    anyhow::ensure!(
+        target != 0 && unsafe { GetForegroundWindow() as usize } == target,
+        "前台窗口已切换，请重新收录"
+    );
+    let selected = if terminal(&n.source_app, &window_class(target)) {
+        None
+    } else {
+        unsafe { selection(target, &mut clip) }
+    };
+    if selected.is_none() && unsafe { GetForegroundWindow() as usize } != target {
+        anyhow::bail!("前台窗口已切换，请重新收录");
+    }
+    if let Some(t) = selected {
         n.content = t
     } else if let Ok(im) = clip.get_image() {
         let img =
@@ -293,4 +343,13 @@ pub fn copy(n: &Note, dir: &Path) -> Result<()> {
         c.set_text(&n.content)?
     }
     Ok(())
+}
+
+#[test]
+fn terminal_windows_do_not_receive_copy_shortcuts() {
+    assert!(terminal("WindowsTerminal.exe", ""));
+    assert!(terminal("unknown.exe", "ConsoleWindowClass"));
+    assert!(terminal("", "CASCADIA_HOSTING_WINDOW_CLASS"));
+    assert!(terminal("pwsh.exe", ""));
+    assert!(!terminal("msedge.exe", "Chrome_WidgetWin_1"));
 }

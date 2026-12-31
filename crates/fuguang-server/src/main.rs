@@ -64,8 +64,11 @@ async fn list(State(s): State<App>, Query(f): Query<Filter>) -> R<Json<Vec<Note>
 async fn write(State(s): State<App>, Json(mut n): Json<Note>) -> R<Json<Note>> {
     work(move || {
         n.normalize()?;
-        for p in n.image_path.iter().chain(n.thumb_path.iter()) {
-            anyhow::ensure!(s.dir.join(p).is_file())
+        // 本地未同步的图片也允许直接删除，墓碑不要求上传附件。
+        if n.deleted_at.is_none() {
+            for p in n.image_path.iter().chain(n.thumb_path.iter()) {
+                anyhow::ensure!(s.dir.join(p).is_file())
+            }
         }
         if n.updated_at == 0 {
             n.hashtags()
@@ -269,5 +272,14 @@ async fn api() -> anyhow::Result<()> {
     );
     call("DELETE", &url, "text/plain", vec![]).await;
     assert!(call("GET", "/notes?since=0", "text/plain", vec![]).await[0]["deleted_at"].is_number());
+    let tombstone = json!({"image_path":format!("{}.webp",id()),"deleted_at":now()});
+    let deleted = call(
+        "POST",
+        "/notes",
+        "application/json",
+        serde_json::to_vec(&tombstone)?,
+    )
+    .await;
+    assert_eq!(deleted["deleted_at"], tombstone["deleted_at"]);
     Ok(())
 }

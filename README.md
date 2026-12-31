@@ -40,3 +40,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy\smoke.ps1
 | deploy | systemd、Caddy、验证脚本与移动端接入 |
 
 详见 [Linux、Android 与 iPhone 指南](deploy/README.md)。
+### 托盘启动与验收
+
+在 PowerShell 运行 `powershell.exe -NoProfile -Command { & .\target\release\fuguang-desktop.exe --tray }` 可延迟创建 GPU 窗口。双击托盘图标打开主界面。常见终端窗口直接读取剪贴板，以免模拟 Ctrl+C 中断命令。列表每页 12 条。
+
+构建后通过 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy\smoke.ps1 -Tray` 测试托盘同步与导出，参数换为 -Desktop 验证主窗口。测试使用临时数据与本机端口 19857。

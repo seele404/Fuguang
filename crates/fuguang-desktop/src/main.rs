@@ -33,10 +33,34 @@ fn pixels(dir: &Path, p: Option<&String>) -> Option<Pixels> {
 fn picture(p: Option<Pixels>) -> slint::Image {
     p.map(slint::Image::from_rgba8).unwrap_or_default()
 }
+mod library;
+use library::{Query, Read};
+use slint::Model;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+type Sender = mpsc::Sender<Job>;
+static EDITING: AtomicBool = AtomicBool::new(false);
+thread_local! {
+ // 仅从 Slint 事件循环访问。托盘启动无需创建窗口或 GPU 上下文。
+ static WINDOW:RefCell<Option<Main>>=const{RefCell::new(None)};
+ static DRAFT:RefCell<Option<Quick>>=const{RefCell::new(None)};
+ static CONFIG:RefCell<sync::Config>=RefCell::new(sync::Config::default());
+ static STATUS:RefCell<String>=const{RefCell::new(String::new())};
+}
+fn on_main(f: impl FnOnce(&Main) + Send + 'static) {
+    let _ = slint::invoke_from_event_loop(move || {
+        WINDOW.with(|w| {
+            let ui = w.borrow().as_ref().map(ComponentHandle::clone_strong);
+            if let Some(u) = ui {
+                f(&u)
+            }
+        })
+    });
+}
 enum Job {
-    Refresh(String, String),
     Action(String, String, String, String),
     Save(Note),
+    Discard(Note),
     Settings(sync::Config),
     Capture(bool, usize, String, String),
 }
@@ -49,90 +73,78 @@ fn store(db: &Db, n: Note) -> Result<()> {
     db.save(n, true, false)?;
     Ok(())
 }
+
+fn quick(n: Note, p: Option<Pixels>, s: Sender) -> Result<()> {
+    let u = Quick::new()?;
+    CONFIG.with(|cfg| u.global::<Ink>().set_light(cfg.borrow().light));
+    u.set_body(n.content.clone().into());
+    u.set_source(format!("{}    {}", n.source_app, n.source_title).into());
+    u.set_pic(picture(p));
+    let weak = u.as_weak();
+    u.on_finish(move |save| {
+        if let Some(u) = weak.upgrade() {
+            let mut n = n.clone();
+            if save {
+                n.content = u.get_body().into();
+                n.reflection = u.get_comment().into();
+                if n.content.trim().is_empty() && n.image_path.is_none() {
+                    n.content = std::mem::take(&mut n.reflection)
+                }
+                if n.content.trim().is_empty() && n.image_path.is_none() {
+                    return;
+                }
+                let _ = s.send(Job::Save(n));
+            } else {
+                let _ = s.send(Job::Discard(n));
+            }
+            let _ = u.hide();
+            DRAFT.with(|cell| cell.replace(None));
+            EDITING.store(false, Ordering::Release);
+        }
+    });
+    let weak = u.as_weak();
+    u.window().on_close_requested(move || {
+        if let Some(u) = weak.upgrade() {
+            u.invoke_finish(false)
+        }
+        slint::CloseRequestResponse::HideWindow
+    });
+    u.show()?;
+    let weak = u.as_weak();
+    DRAFT.with(|cell| cell.replace(Some(u)));
+    slint::Timer::single_shot(Duration::ZERO, move || {
+        if let Some(u) = weak.upgrade() {
+            native::show(u.window(), true);
+            u.invoke_ready()
+        }
+    });
+    Ok(())
+}
 fn worker(
     root: PathBuf,
     rx: mpsc::Receiver<Job>,
-    w: slint::Weak<Main>,
-    quick: slint::Weak<Quick>,
-    pending: std::sync::Arc<Mutex<Note>>,
+    tx: Sender,
     wake: mpsc::SyncSender<()>,
 ) -> Result<()> {
     let dir = root.join("assets");
     fs::create_dir_all(&dir)?;
     let db = Db::open(root.join("notes.sqlite"))?;
-    let cfg = sync::config(&root);
-    w.upgrade_in_event_loop(move |u| {
-        u.set_url(cfg.url.into());
-        u.set_token(cfg.token.into());
-        u.set_folder(cfg.path.into());
-        u.set_light(cfg.light);
-        u.invoke_refresh()
-    })?;
     let _ = wake.try_send(());
     for job in rx {
+        let is_edit = matches!(job, Job::Capture(false, ..));
         let result = (|| -> Result<()> {
             match job {
                 Job::Settings(c) => {
-                    fs::write(root.join("settings.json"), serde_json::to_vec(&c)?)?;
+                    let tmp = root.join("settings.tmp");
+                    fs::write(&tmp, serde_json::to_vec(&c)?)?;
+                    fs::rename(tmp, root.join("settings.json"))?;
                 }
-                Job::Refresh(q, f) => {
-                    let mut labels = std::collections::BTreeSet::new();
-                    for n in db.list(None, "", "", false)? {
-                        labels.extend(n.tags)
-                    }
-                    let mut rows = vec![];
-                    for n in db.list(None, &q, f.strip_prefix('#').unwrap_or(""), false)? {
-                        if !match f.as_str() {
-                            "待复盘" => n.status == "inbox",
-                            "已归档" => n.status == "archived",
-                            "桌面软件" => n.source_device == "desktop",
-                            "手机拍照" => n.source_device == "mobile_camera",
-                            "手机截屏" => n.source_device == "mobile_screenshot",
-                            _ => true,
-                        } {
-                            continue;
+                Job::Discard(n) => {
+                    for p in n.image_path.iter().chain(n.thumb_path.iter()) {
+                        if asset(p) {
+                            let _ = fs::remove_file(dir.join(p));
                         }
-                        let pic = pixels(&dir, n.thumb_path.as_ref());
-                        rows.push((n, pic))
                     }
-                    w.upgrade_in_event_loop(move |u| {
-                        if u.get_query() != q.as_str() || u.get_filter() != f.as_str() {
-                            return;
-                        }
-                        let rows = rows
-                            .into_iter()
-                            .map(|(n, p)| Row {
-                                key: n.id.into(),
-                                body: n.content.into(),
-                                meta: format!(
-                                    "{}   ·   {}",
-                                    if n.source_app.is_empty() {
-                                        &n.source_device
-                                    } else {
-                                        &n.source_app
-                                    },
-                                    n.source_title
-                                )
-                                .into(),
-                                tags: n
-                                    .tags
-                                    .iter()
-                                    .map(|t| format!("#{t}"))
-                                    .collect::<Vec<_>>()
-                                    .join(" ")
-                                    .into(),
-                                comment: n.reflection.into(),
-                                has: p.is_some(),
-                                pic: picture(p),
-                                archived: n.status == "archived",
-                            })
-                            .collect::<Vec<_>>();
-                        u.set_rows(ModelRc::new(VecModel::from(rows)));
-                        u.set_labels(ModelRc::new(VecModel::from(
-                            labels.into_iter().map(Into::into).collect::<Vec<_>>(),
-                        )));
-                        u.invoke_clamp_pos();
-                    })?;
                     return Ok(());
                 }
                 Job::Capture(fast, h, app, title) => {
@@ -147,15 +159,12 @@ fn worker(
                     )?;
                     if !fast {
                         let p = pixels(&dir, n.thumb_path.as_ref());
-                        *pending.lock().unwrap() = n.clone();
-                        quick.upgrade_in_event_loop(move |u| {
-                            u.set_body(n.content.into());
-                            u.set_source(format!("{}    {}", n.source_app, n.source_title).into());
-                            u.set_pic(picture(p));
-                            u.set_comment("".into());
-                            let _ = u.show();
-                            native::show(u.window(), true);
-                            u.invoke_ready()
+                        let s = tx.clone();
+                        slint::invoke_from_event_loop(move || {
+                            if let Err(e) = quick(n, p, s) {
+                                EDITING.store(false, Ordering::Release);
+                                notify(&e.to_string())
+                            }
                         })?;
                         return Ok(());
                     }
@@ -169,21 +178,14 @@ fn worker(
                     notify("已拾入浮光")
                 }
                 Job::Action(a, k, c, t) => {
+                    if a == "复制" {
+                        native::copy(&db.get(&k)?, &dir)?;
+                        notify("已复制");
+                        return Ok(());
+                    }
+                    let _guard = WRITE.lock().unwrap();
                     let mut n = db.get(&k)?;
                     match a.as_str() {
-                        "复制" => {
-                            native::copy(&n, &dir)?;
-                            notify("已复制");
-                            return Ok(());
-                        }
-                        "image" => {
-                            let p = pixels(&dir, n.image_path.as_ref());
-                            w.upgrade_in_event_loop(move |u| {
-                                u.set_large(picture(p));
-                                u.set_zoom(true)
-                            })?;
-                            return Ok(());
-                        }
                         "d" | "删除" => n.deleted_at = Some(now()),
                         "save" => {
                             n.reflection = c;
@@ -193,67 +195,74 @@ fn worker(
                                 .collect()
                         }
                         "恢复" => n.status = "inbox".into(),
-                        _ => n.status = "archived".into(),
+                        "归档" | "e" => n.status = "archived".into(),
+                        _ => return Ok(()),
                     }
-                    store(&db, n)?;
+                    db.save(n, true, false)?;
                 }
             }
             let _ = wake.try_send(());
-            w.upgrade_in_event_loop(|u| u.invoke_refresh())?;
+            on_main(|u| u.invoke_refresh());
             Ok(())
         })();
         if let Err(e) = result {
+            if is_edit {
+                EDITING.store(false, Ordering::Release)
+            }
             notify(&e.to_string())
         }
     }
     Ok(())
 }
-fn main() -> Result<()> {
+fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
     let main = Main::new()?;
-    let quick = Quick::new()?;
-    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into()))
-        .join("Fuguang");
-    let (tx, rx) = mpsc::channel();
-    let (wake, pulse) = mpsc::sync_channel(1);
-    let w = main.as_weak();
-    let base = root.clone();
-    thread::spawn(move || loop {
-        if let Err(mpsc::RecvTimeoutError::Disconnected) =
-            pulse.recv_timeout(Duration::from_secs(45))
-        {
-            break;
-        }
-        let state = sync::sync(&base, &w).unwrap_or_else(|e| format!("同步或备份失败 {e}"));
-        let _ = w.upgrade_in_event_loop(move |u| u.set_state(state.into()));
+    CONFIG.with(|cfg| {
+        let c = cfg.borrow();
+        main.set_light(c.light);
+        main.set_url(c.url.as_str().into());
+        main.set_token(c.token.as_str().into());
+        main.set_folder(c.path.as_str().into());
     });
-    let pending = std::sync::Arc::new(Mutex::new(Note::default()));
-    let (w, q, d) = (main.as_weak(), quick.as_weak(), pending.clone());
-    thread::spawn(move || {
-        if let Err(e) = worker(root, rx, w, q, d, wake) {
-            notify(&e.to_string())
-        }
-    });
-    let s = tx.clone();
+    STATUS.with(|s| main.set_state(s.borrow().as_str().into()));
     let w = main.as_weak();
+    let r = reads.clone();
     main.on_refresh(move || {
         if let Some(u) = w.upgrade() {
-            let _ = s.send(Job::Refresh(u.get_query().into(), u.get_filter().into()));
+            if u.window().is_visible() {
+                let _ = r.send(Read::List(Query::from(&u)));
+            }
+        }
+    });
+    let w = main.as_weak();
+    let r = reads.clone();
+    main.on_preview(move |i| {
+        if let Some(u) = w.upgrade() {
+            u.set_review_pic(slint::Image::default());
+            if let Some(row) = u.get_rows().row_data(i as usize).filter(|row| row.has) {
+                let _ = r.send(Read::Preview(i, row.key.into()));
+            }
         }
     });
     let s = tx.clone();
     main.on_action(move |a, k, c, t| {
-        let _ = s.send(Job::Action(a.into(), k.into(), c.into(), t.into()));
+        if a == "image" {
+            let _ = reads.send(Read::Full(k.into()));
+        } else {
+            let _ = s.send(Job::Action(a.into(), k.into(), c.into(), t.into()));
+        }
     });
-    let s = tx.clone();
     let w = main.as_weak();
     main.on_persist(move || {
         if let Some(u) = w.upgrade() {
-            let _ = s.send(Job::Settings(sync::Config {
+            let cfg = sync::Config {
                 url: u.get_url().trim().into(),
                 token: u.get_token().trim().into(),
-                path: u.get_folder().into(),
+                path: u.get_folder().trim().into(),
                 light: u.get_light(),
-            }));
+            };
+            CONFIG.with(|c| c.replace(cfg.clone()));
+            u.set_state("正在保存".into());
+            let _ = tx.send(Job::Settings(cfg));
         }
     });
     let w = main.as_weak();
@@ -266,24 +275,94 @@ fn main() -> Result<()> {
                 "max" => win.set_maximized(!win.is_maximized()),
                 _ => {
                     let _ = u.hide();
+                    WINDOW.with(|cell| cell.replace(None));
                 }
             }
         }
     });
-    let q = quick.as_weak();
-    let s = tx.clone();
-    quick.on_finish(move |save| {
-        if let Some(u) = q.upgrade() {
-            if save {
-                let mut n = pending.lock().unwrap().clone();
-                n.content = u.get_body().into();
-                n.reflection = u.get_comment().into();
-                if n.content.trim().is_empty() && n.image_path.is_none() {
-                    n.content = std::mem::take(&mut n.reflection)
+    let w = main.as_weak();
+    main.window().on_close_requested(move || {
+        if let Some(u) = w.upgrade() {
+            u.invoke_system("hide".into())
+        }
+        slint::CloseRequestResponse::HideWindow
+    });
+    main.show()?;
+    main.invoke_refresh();
+    WINDOW.with(|cell| cell.replace(Some(main)));
+    Ok(())
+}
+fn foreground(tx: Sender, r: mpsc::Sender<Read>) {
+    if WINDOW.with(|cell| cell.borrow().is_none()) {
+        if let Err(e) = open_main(tx, r) {
+            notify(&e.to_string());
+            return;
+        }
+    }
+    on_main(|u| native::show(u.window(), false))
+}
+
+fn main() -> Result<()> {
+    std::env::set_var("SLINT_DESTROY_WINDOW_ON_HIDE", "1");
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name("femtovg".into())
+        .select()?;
+    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into()))
+        .join("Fuguang");
+    let (tx, rx) = mpsc::channel();
+    let (reads, requests) = mpsc::channel();
+    let (wake, pulse) = mpsc::sync_channel(1);
+    let base = root.clone();
+    thread::spawn(move || loop {
+        if let Err(mpsc::RecvTimeoutError::Disconnected) =
+            pulse.recv_timeout(Duration::from_secs(45))
+        {
+            break;
+        }
+        let mut changed = false;
+        let state =
+            sync::sync(&base, &mut changed).unwrap_or_else(|e| format!("同步或备份失败 {e}"));
+        let _ = slint::invoke_from_event_loop(move || {
+            STATUS.with(|s| s.replace(state.clone()));
+            WINDOW.with(|cell| {
+                if let Some(u) = cell.borrow().as_ref() {
+                    u.set_state(state.into());
+                    if changed {
+                        u.invoke_refresh()
+                    }
                 }
-                let _ = s.send(Job::Save(n));
+            })
+        });
+    });
+    let s = tx.clone();
+    let r = reads.clone();
+    let tray = std::env::args().any(|a| a == "--tray");
+    thread::spawn(move || {
+        // 完成首次建库及 WAL 初始化后再启动并发读取。
+        if let Err(e) = fs::create_dir_all(root.join("assets"))
+            .map_err(anyhow::Error::from)
+            .and_then(|_| Db::open(root.join("notes.sqlite")))
+        {
+            notify(&e.to_string());
+            return;
+        }
+        let base = root.clone();
+        thread::spawn(move || {
+            if let Err(e) = library::worker(base, requests) {
+                notify(&e.to_string())
             }
-            let _ = u.hide();
+        });
+        let config = sync::config(&root);
+        let t = s.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            CONFIG.with(|c| c.replace(config));
+            if !tray {
+                foreground(t, r)
+            }
+        });
+        if let Err(e) = worker(root, rx, s, wake) {
+            notify(&e.to_string())
         }
     });
     let manager = GlobalHotKeyManager::new()?;
@@ -318,14 +397,25 @@ fn main() -> Result<()> {
         .with_tooltip("浮光  Alt+Q / Alt+W")
         .with_icon(icon)
         .build()?;
-    let w = main.as_weak();
+
     let quit = exit.id().clone();
     let show = open.id().clone();
     thread::spawn(move || loop {
-        if let Ok(e) = GlobalHotKeyEvent::receiver().recv_timeout(Duration::from_millis(60)) {
+        if let Ok(e) = GlobalHotKeyEvent::receiver().recv_timeout(Duration::from_millis(50)) {
             if e.state == HotKeyState::Pressed {
+                let silent = e.id == fast.id();
+                if !silent && EDITING.swap(true, Ordering::AcqRel) {
+                    let _ = slint::invoke_from_event_loop(|| {
+                        DRAFT.with(|c| {
+                            if let Some(u) = c.borrow().as_ref() {
+                                native::show(u.window(), true)
+                            }
+                        })
+                    });
+                    continue;
+                }
                 let (h, a, t) = native::source();
-                let _ = tx.send(Job::Capture(e.id == fast.id(), h, a, t));
+                let _ = tx.send(Job::Capture(silent, h, a, t));
             }
         }
         let m = MenuEvent::receiver().try_recv().ok().map(|e| e.id);
@@ -339,13 +429,11 @@ fn main() -> Result<()> {
                 Ok(TrayIconEvent::DoubleClick { .. })
             )
         {
-            let _ = w.upgrade_in_event_loop(|u| {
-                let _ = u.show();
-                native::show(u.window(), false);
-            });
+            let s = tx.clone();
+            let r = reads.clone();
+            let _ = slint::invoke_from_event_loop(move || foreground(s, r));
         }
     });
-    main.show()?;
     slint::run_event_loop_until_quit()?;
     Ok(())
 }

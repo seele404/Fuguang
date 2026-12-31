@@ -109,7 +109,13 @@ impl Note {
             ensure!(asset(p));
             let dest = out.join("assets").join(p);
             if !dest.exists() {
-                fs::copy(base.join(p), dest)?;
+                // 中断时保留原文件，避免把残缺图片误认为已备份。
+                let tmp = dest.with_extension(id());
+                let result = fs::copy(base.join(p), &tmp).and_then(|_| fs::rename(&tmp, &dest));
+                if let Err(e) = result {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e.into());
+                }
             }
             body += &format!("\n![](assets/{p})\n")
         }
@@ -129,6 +135,9 @@ impl Db {
         let c = Connection::open(p)?;
         c.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY,t INTEGER,j TEXT,dirty INTEGER);
 CREATE INDEX IF NOT EXISTS changes ON notes(t);
+CREATE INDEX IF NOT EXISTS dirty_changes ON notes(t) WHERE dirty=1;
+CREATE TABLE IF NOT EXISTS export_target(slot INTEGER PRIMARY KEY,path TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS export_queue(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE);
 CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(id UNINDEXED,body);
 CREATE TABLE IF NOT EXISTS cursors(url TEXT PRIMARY KEY,t INTEGER);")?;
         Ok(Self(c))
@@ -152,6 +161,13 @@ CREATE TABLE IF NOT EXISTS cursors(url TEXT PRIMARY KEY,t INTEGER);")?;
             "INSERT OR REPLACE INTO notes VALUES(?,?,?,?)",
             params![n.id, n.updated_at, serde_json::to_string(&n)?, dirty],
         )?;
+        // 在笔记事务内排队。每次变更新建序号，以便区分写盘期间的再次编辑。
+        if !server {
+            tx.execute(
+                "INSERT OR REPLACE INTO export_queue(id) SELECT ? WHERE EXISTS(SELECT 1 FROM export_target)",
+                [&n.id],
+            )?;
+        }
         tx.execute("DELETE FROM search WHERE id=?", [&n.id])?;
         if n.deleted_at.is_none() {
             tx.execute(
@@ -172,6 +188,80 @@ CREATE TABLE IF NOT EXISTS cursors(url TEXT PRIMARY KEY,t INTEGER);")?;
         }
         tx.commit()?;
         Ok(n)
+    }
+    /// 仅首次启用、切换路径或备份目录被移除后重建时，才把全部记录重新入队。
+    pub fn export_pending(&self, base: &Path, out: &Path) -> Result<usize> {
+        let assets = out.join("assets");
+        let recreate = !assets.exists();
+        fs::create_dir_all(&assets)?;
+        let dest = fs::canonicalize(out)?;
+        let target = dest.to_string_lossy();
+        let switched = self.0.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM export_target WHERE slot=1 AND path=?)",
+            [&*target],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if recreate || switched {
+            let tx = self.0.unchecked_transaction()?;
+            tx.execute(
+                "INSERT OR REPLACE INTO export_target VALUES(1,?)",
+                [&*target],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO export_queue(id) SELECT id FROM notes",
+                [],
+            )?;
+            tx.commit()?;
+        }
+
+        let until: i64 =
+            self.0
+                .query_row("SELECT IFNULL(MAX(seq),0) FROM export_queue", [], |r| {
+                    r.get(0)
+                })?;
+        let mut after = 0;
+        let mut saved = 0;
+        let mut errors = 0;
+        let mut first = None;
+        while after < until {
+            // 磁盘 I/O 不在数据库事务中执行。失败项留到下轮，其他笔记继续导出。
+            let page = {
+                let mut st = self.0.prepare(
+                    "SELECT q.seq,n.j FROM export_queue q JOIN notes n ON n.id=q.id
+                     WHERE q.seq>? AND q.seq<=? ORDER BY q.seq LIMIT 32",
+                )?;
+                let rows = st.query_map([after, until], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if page.is_empty() {
+                break;
+            }
+            let mut ack = Vec::new();
+            for (seq, j) in page {
+                after = seq;
+                let n: Note = serde_json::from_str(&j)?;
+                match n.export(base, out) {
+                    Ok(()) => ack.push(seq),
+                    Err(e) => {
+                        errors += 1;
+                        first.get_or_insert(e.context(format!("导出 {}", n.id)));
+                    }
+                }
+            }
+            if !ack.is_empty() {
+                let tx = self.0.unchecked_transaction()?;
+                for seq in ack {
+                    saved += tx.execute("DELETE FROM export_queue WHERE seq=?", [seq])?;
+                }
+                tx.commit()?;
+            }
+        }
+        if let Some(err) = first {
+            return Err(err.context(format!("{errors} 条备份失败，将重试")));
+        }
+        Ok(saved)
     }
     pub fn list(&self, since: Option<i64>, q: &str, tag: &str, dirty: bool) -> Result<Vec<Note>> {
         self.page(since, q, tag, dirty, -1)
@@ -250,5 +340,47 @@ fn roundtrip() -> Result<()> {
     assert_eq!(db.list(Some(t), "", "", false)?.len(), 1);
     assert!(db.list(None, "", "", false)?.is_empty());
     fs::remove_dir_all(d)?;
+    Ok(())
+}
+
+#[test]
+fn incremental_backup_retries_only_failed_notes() -> Result<()> {
+    let db = Db::open(":memory:")?;
+    let base = std::env::temp_dir().join(id());
+    let out = base.join("backup");
+    let mut first = db.save(
+        Note {
+            content: "初始文字".into(),
+            ..Default::default()
+        },
+        true,
+        false,
+    )?;
+    assert_eq!(db.export_pending(&base, &out)?, 1);
+    assert_eq!(db.export_pending(&base, &out)?, 0);
+    let image = db.save(
+        Note {
+            image_path: Some(format!("{}.webp", id())),
+            ..Default::default()
+        },
+        true,
+        false,
+    )?;
+    // 两端时钟可能存在偏差。较早时间戳的远端变更也必须进入导出队列。
+    first.updated_at = 1;
+    first.content = "远端变更".into();
+    db.save(first.clone(), false, false)?;
+    assert!(db.export_pending(&base, &out).is_err());
+    let md = out.join(format!("{}.md", first.id));
+    assert!(fs::read_to_string(&md)?.contains("远端变更"));
+    image::RgbImage::new(2, 2).save(base.join(image.image_path.as_ref().unwrap()))?;
+    assert_eq!(db.export_pending(&base, &out)?, 1);
+    assert_eq!(db.export_pending(&base, &base.join("second"))?, 2);
+    assert_eq!(db.export_pending(&base, &out)?, 2);
+    first.deleted_at = Some(now());
+    db.save(first, true, false)?;
+    assert_eq!(db.export_pending(&base, &out)?, 1);
+    assert!(!md.exists());
+    fs::remove_dir_all(base)?;
     Ok(())
 }
