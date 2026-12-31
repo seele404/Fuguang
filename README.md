@@ -6,7 +6,11 @@ Windows 原生速记与复盘，配套自托管服务和手机 PWA。单用户�
 
 开始迭代前先读 [AGENTS.md](AGENTS.md)。下面是 v2 设计与提示词，功能状态以当前代码和实际验证为准。没有自动读取仓库说明的助手，请把 [接手提示词 A](docs/v2/06-prompts.md) 与相关文件一同提供给它。
 
-[产品纲领](docs/v2/01-product.md) · [收录与复盘](docs/v2/02-experience.md) · [外部 AI 与 MCP](docs/v2/03-memory.md) · [工程路线](docs/v2/04-engineering.md) · [决策与验收](docs/v2/05-decisions.md) · [提示词库](docs/v2/06-prompts.md)
+[产品纲领](docs/v2/01-product.md) · [收录与复盘](docs/v2/02-experience.md) · [外部 AI 与 MCP](docs/v2/03-memory.md) · [工程路线](docs/v2/04-engineering.md) · [决策与验收](docs/v2/05-decisions.md) · [提示词库](docs/v2/06-prompts.md) · [美术纲领](docs/v2/07-art-direction.md)
+
+## 桌面主题
+
+点击标题栏右上角的主题名，或在设置页点击「外观」。可选夜墨白梅、晨纸海棠、窗外树影、秋夜银杏、纯净深色与纯净浅色。点击即生效并保存在本机，Esc 关闭选择器。新安装默认夜墨白梅。只存有明暗偏好的旧配置保留对应的纯色外观。搜索和复盘时隐藏装饰，速记浮窗沿用当前配色。
 
 ## PowerShell
 

@@ -11,10 +11,11 @@
 
 | 工作 | 必读 | 对照实现 |
 |---|---|---|
+| UI、主题、插画、排版与窗口布局 | [美术纲领](docs/v2/07-art-direction.md) | Slint 主题、窗口与实机对照 |
 | Windows 捕获、PWA、卡片、复盘、提醒 | [体验设计](docs/v2/02-experience.md) | desktop 的 native.rs、main.rs、library.rs、ui.slint 和 server/src 内嵌页面 |
 | 外部 AI、检索、分享、OCR、MCP | [证据与授权](docs/v2/03-memory.md) | Note、搜索、导出与鉴权实际边界 |
 | 数据、同步、性能、迁移、测试 | [工程路线](docs/v2/04-engineering.md) | core/src/lib.rs、desktop/src/sync.rs、server/src/main.rs |
-| 需求评审、版本规划 | 全部六篇 | [使用说明](README.md) 与当前分支差异 |
+| 需求评审、版本规划 | 全部七篇 | [使用说明](README.md) 与当前分支差异 |
 
 ## 三条不可悄悄改变的承诺
 
