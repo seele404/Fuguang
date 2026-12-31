@@ -1,6 +1,9 @@
 use super::*;
+use fuguang_core::search::{format_delta, parse_query, SearchParams};
 use slint::Model;
 const SIZE: i32 = 12;
+// 桌面端默认按东八区切分“今天/上周”等自然日期，避免引入额外时间库依赖。
+const DEFAULT_TZ_OFFSET_MS: i64 = 8 * 3600 * 1000;
 static REV: AtomicUsize = AtomicUsize::new(0);
 pub struct Query {
     rev: usize,
@@ -8,6 +11,9 @@ pub struct Query {
     review: bool,
     filter: String,
     q: String,
+    ignore_time: bool,
+    ignore_device: bool,
+    ignore_image: bool,
 }
 impl Query {
     pub fn from(u: &Main) -> Self {
@@ -17,68 +23,104 @@ impl Query {
             review: u.get_review(),
             filter: u.get_filter().into(),
             q: u.get_query().into(),
+            ignore_time: u.get_ignore_time(),
+            ignore_device: u.get_ignore_device(),
+            ignore_image: u.get_ignore_image(),
         }
     }
     fn stale(&self) -> bool {
         self.rev != REV.load(Ordering::Relaxed)
     }
-    // 先在数据库内过滤再分页。复盘仅保留文本和图片引用，切换条目后单独读图。
-    fn select(&self, db: &Db) -> Result<Vec<Note>> {
-        let (status, device) = match self.filter.as_str() {
+    fn params(&self, now_ms: i64) -> (SearchParams, Option<String>, Option<String>, bool) {
+        let (status, sidebar_device) = match self.filter.as_str() {
             "待复盘" => ("inbox", ""),
             "已归档" => ("archived", ""),
             "桌面软件" => ("", "desktop"),
             "手机拍照" => ("", "mobile_camera"),
             "手机截屏" => ("", "mobile_screenshot"),
+            "手机图片" => ("", "mobile_image"),
+            "手机文字" => ("", "mobile_text"),
             _ => ("", ""),
         };
         let tag = self.filter.strip_prefix('#').unwrap_or("");
-        let mut sql=db.0.prepare_cached("SELECT j FROM notes WHERE json_extract(j,'$.deleted_at') IS NULL
-AND (?1='' OR json_extract(j,'$.status')=?1)
-AND (?2='' OR json_extract(j,'$.source_device')=?2)
-AND (?3='' OR EXISTS(SELECT 1 FROM json_each(j,'$.tags') WHERE value=?3))
-AND (?4='' OR id IN (SELECT id FROM search WHERE search MATCH ?5 UNION SELECT id FROM search WHERE instr(lower(body),lower(?4))>0))
-ORDER BY t DESC,id LIMIT ?6 OFFSET ?7")?;
-        let rows = sql.query_map(
-            params![
-                status,
-                device,
-                tag,
-                self.q,
-                format!("\"{}\"", self.q.replace('"', "\"\"")),
-                if self.review { -1 } else { SIZE + 1 },
-                if self.review { 0 } else { self.page * SIZE }
-            ],
-            |r| r.get::<_, String>(0),
-        )?;
-        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+        let parsed = if self.review {
+            Default::default()
+        } else {
+            parse_query(&self.q, now_ms, DEFAULT_TZ_OFFSET_MS)
+        };
+        let time_chip = if !self.ignore_time {
+            parsed.time_label.clone()
+        } else {
+            None
+        };
+        let device_chip = if !self.ignore_device && sidebar_device.is_empty() {
+            parsed.device_label.clone()
+        } else {
+            None
+        };
+        let image_chip = !self.ignore_image && parsed.has_image;
+        let device = if !sidebar_device.is_empty() {
+            sidebar_device.to_owned()
+        } else if !self.ignore_device {
+            parsed.device.clone().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let sp = SearchParams {
+            status: status.into(),
+            device,
+            tag: tag.into(),
+            keywords: parsed.keywords,
+            since_ms: if !self.ignore_time {
+                parsed.since_ms
+            } else {
+                None
+            },
+            until_ms: if !self.ignore_time {
+                parsed.until_ms
+            } else {
+                None
+            },
+            has_image: image_chip,
+            scope_id: None,
+            limit: if self.review { -1 } else { SIZE as i64 },
+            offset: if self.review {
+                0
+            } else {
+                (self.page * SIZE) as i64
+            },
+        };
+        (sp, time_chip, device_chip, image_chip)
     }
+    // 统一复用 core 检索语义。复盘仅保留文本和图片引用，切换条目后单独读图。
     fn update(self, db: &Db, dir: &Path) -> Result<()> {
         if self.stale() {
             return Ok(());
         }
-        let mut found = self.select(db)?;
-        let more = !self.review && found.len() > SIZE as usize;
-        if more {
-            found.truncate(SIZE as usize)
-        }
+        let (sp, time_chip, device_chip, image_chip) = self.params(now());
+        let has_keywords = !sp.keywords.is_empty();
+        let (found, more) = db.search(&sp)?;
+        let more = !self.review && more;
         let labels=db.0.prepare_cached("SELECT DISTINCT value FROM notes,json_each(j,'$.tags') WHERE json_extract(j,'$.deleted_at') IS NULL ORDER BY value")?.query_map([],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
         let mut rows = vec![];
-        for n in found {
+        for hit in found {
             if self.stale() {
                 return Ok(());
             }
             let pic = if self.review {
                 None
             } else {
-                pixels(dir, n.thumb_path.as_ref())
+                pixels(dir, hit.note.thumb_path.as_ref())
             };
-            rows.push((n, pic))
+            rows.push((hit, pic))
         }
         on_main(move |u| {
             if self.stale() || !u.window().is_visible() || self.review != u.get_review() {
                 return;
             }
+            u.set_time_chip(time_chip.unwrap_or_default().into());
+            u.set_device_chip(device_chip.unwrap_or_default().into());
+            u.set_image_chip(image_chip);
             if rows.is_empty() && self.page > 0 && !self.review {
                 u.set_page(self.page - 1);
                 u.invoke_refresh();
@@ -86,25 +128,20 @@ ORDER BY t DESC,id LIMIT ?6 OFFSET ?7")?;
             }
             let rows = rows
                 .into_iter()
-                .map(|(n, p)| {
-                    let source = if !n.source_app.is_empty() {
-                        n.source_app
+                .map(|(hit, p)| {
+                    let n = hit.note;
+                    let has_title = !n.source_title.is_empty();
+                    let no_ocr_hint = n.image_path.is_some() && n.ocr_text.is_empty() && has_keywords;
+                    let reason = if has_keywords {
+                        hit.match_reason
                     } else {
-                        match n.source_device.as_str() {
-                            "mobile_camera" => "手机拍照",
-                            "mobile_screenshot" => "手机截屏",
-                            _ => "桌面软件",
-                        }
-                        .into()
+                        String::new()
                     };
+                    let meta = format_meta(&n);
                     Row {
                         key: n.id.into(),
                         body: n.content.into(),
-                        meta: if n.source_title.is_empty() {
-                            source.into()
-                        } else {
-                            format!("{source}   ·   {}", n.source_title).into()
-                        },
+                        meta: meta.into(),
                         tags: n
                             .tags
                             .iter()
@@ -116,6 +153,10 @@ ORDER BY t DESC,id LIMIT ?6 OFFSET ?7")?;
                         has: n.image_path.is_some(),
                         pic: picture(p),
                         archived: n.status == "archived",
+                        has_title,
+                        local_only: n.local_only,
+                        reason: reason.into(),
+                        no_ocr_hint,
                     }
                 })
                 .collect::<Vec<_>>();
@@ -132,10 +173,50 @@ ORDER BY t DESC,id LIMIT ?6 OFFSET ?7")?;
         Ok(())
     }
 }
+
+/// 诚实展示来源：剪贴板回退不把前台应用伪装为内容作者。
+pub fn format_meta(n: &Note) -> String {
+    let base_device = match n.source_device.as_str() {
+        "mobile_camera" => "手机拍照",
+        "mobile_screenshot" => "手机截屏",
+        "mobile_image" => "手机图片",
+        "mobile_text" => "手机文字",
+        _ => "桌面软件",
+    };
+    let source = match n.capture_method.as_str() {
+        "clipboard_image" => {
+            if n.source_app.is_empty() {
+                "剪贴板图片".into()
+            } else {
+                format!("剪贴板图片 · 收录时前台: {}", n.source_app)
+            }
+        }
+        "clipboard_text" => {
+            if n.source_app.is_empty() {
+                "剪贴板文字".into()
+            } else {
+                format!("剪贴板文字 · 收录时前台: {}", n.source_app)
+            }
+        }
+        _ if !n.source_app.is_empty() => n.source_app.clone(),
+        _ => base_device.into(),
+    };
+    let mut parts = vec![source];
+    if !n.source_title.is_empty() {
+        parts.push(n.source_title.clone());
+    }
+    if n.local_only {
+        parts.push("仅本机".into());
+    }
+    parts.join("   ·   ")
+}
+
 pub enum Read {
     List(Query),
     Preview(i32, String),
     Full(String),
+    Nearby(String),
+    PrivacyRules,
 }
 pub fn worker(root: PathBuf, rx: mpsc::Receiver<Read>) -> Result<()> {
     let dir = root.join("assets");
@@ -168,6 +249,35 @@ pub fn worker(root: PathBuf, rx: mpsc::Receiver<Read>) -> Result<()> {
                         }
                     })
                 }
+                Read::Nearby(key) => {
+                    let anchor_meta = db.get(&key).map(|n| format_meta(&n)).unwrap_or_default();
+                    let items = db.nearby(&key, 20 * 60 * 1000, 2, None)?;
+                    on_main(move |u| {
+                        if !u.window().is_visible() {
+                            return;
+                        }
+                        let rows = items
+                            .into_iter()
+                            .map(|h| NearRow {
+                                body: if h.note.content.trim().is_empty() && h.note.image_path.is_some() {
+                                    "[图片记录]".into()
+                                } else {
+                                    h.note.content.clone().into()
+                                },
+                                meta: format_meta(&h.note).into(),
+                                delta: format_delta(h.delta_ms).into(),
+                                key: h.note.id.into(),
+                            })
+                            .collect::<Vec<_>>();
+                        u.set_nearby_anchor_meta(anchor_meta.into());
+                        u.set_nearby_rows(ModelRc::new(VecModel::from(rows)));
+                        u.set_nearby_open(true);
+                    })
+                }
+                Read::PrivacyRules => {
+                    let apps = db.hidden_title_apps()?.join(" ");
+                    on_main(move |u| u.set_hidden_apps(apps.into()));
+                }
             }
             Ok(())
         })();
@@ -197,9 +307,14 @@ fn filter_then_page() -> Result<()> {
         review: false,
         filter: "待复盘".into(),
         q: "闪念".into(),
+        ignore_time: false,
+        ignore_device: false,
+        ignore_image: false,
     };
-    assert_eq!(q.select(&db)?.len(), 4);
+    let (sp, ..) = q.params(now());
+    assert_eq!(db.search(&sp)?.0.len(), 4);
     q.review = true;
-    assert_eq!(q.select(&db)?.len(), 16);
+    let (sp, ..) = q.params(now());
+    assert_eq!(db.search(&sp)?.0.len(), 16);
     Ok(())
 }

@@ -61,7 +61,7 @@ enum Job {
     Action(String, String, String, String),
     Save(Note),
     Discard(Note),
-    Settings(sync::Config),
+    Settings(sync::Config, String),
     Capture(bool, usize, String, String),
 }
 fn notify(s: &str) {
@@ -141,10 +141,16 @@ fn worker(
         let is_edit = matches!(job, Job::Capture(false, ..));
         let result = (|| -> Result<()> {
             match job {
-                Job::Settings(c) => {
+                Job::Settings(c, hidden_apps) => {
                     let tmp = root.join("settings.tmp");
                     fs::write(&tmp, serde_json::to_vec(&c)?)?;
                     fs::rename(tmp, root.join("settings.json"))?;
+                    let apps: Vec<String> = hidden_apps
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect();
+                    let _guard = WRITE.lock().unwrap();
+                    db.set_hidden_title_apps(&apps)?;
                 }
                 Job::Discard(n) => {
                     for p in n.image_path.iter().chain(n.thumb_path.iter()) {
@@ -191,21 +197,31 @@ fn worker(
                         return Ok(());
                     }
                     let _guard = WRITE.lock().unwrap();
-                    let mut n = db.get(&k)?;
-                    match a.as_str() {
-                        "d" | "删除" => n.deleted_at = Some(now()),
-                        "save" => {
-                            n.reflection = c;
-                            n.tags = t
-                                .split_whitespace()
-                                .map(|x| x.trim_start_matches('#').to_owned())
-                                .collect()
+                    if a == "clear_title" {
+                        db.clear_source_title(&k)?;
+                        notify("已清除来源标题");
+                    } else if a == "local_only" {
+                        let mut n = db.get(&k)?;
+                        n.local_only = !n.local_only;
+                        let dirty = !n.local_only;
+                        db.save(n, dirty, false)?;
+                    } else {
+                        let mut n = db.get(&k)?;
+                        match a.as_str() {
+                            "d" | "删除" => n.deleted_at = Some(now()),
+                            "save" => {
+                                n.reflection = c;
+                                n.tags = t
+                                    .split_whitespace()
+                                    .map(|x| x.trim_start_matches('#').to_owned())
+                                    .collect()
+                            }
+                            "恢复" => n.status = "inbox".into(),
+                            "归档" | "e" => n.status = "archived".into(),
+                            _ => return Ok(()),
                         }
-                        "恢复" => n.status = "inbox".into(),
-                        "归档" | "e" => n.status = "archived".into(),
-                        _ => return Ok(()),
+                        db.save(n, true, false)?;
                     }
-                    db.save(n, true, false)?;
                 }
             }
             let _ = wake.try_send(());
@@ -251,9 +267,12 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
         }
     });
     let s = tx.clone();
+    let r = reads.clone();
     main.on_action(move |a, k, c, t| {
         if a == "image" {
-            let _ = reads.send(Read::Full(k.into()));
+            let _ = r.send(Read::Full(k.into()));
+        } else if a == "nearby" {
+            let _ = r.send(Read::Nearby(k.into()));
         } else {
             let _ = s.send(Job::Action(a.into(), k.into(), c.into(), t.into()));
         }
@@ -267,9 +286,10 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
                 path: u.get_folder().trim().into(),
                 light: u.get_light(),
             };
+            let hidden_apps: String = u.get_hidden_apps().into();
             CONFIG.with(|c| c.replace(cfg.clone()));
             u.set_state("正在保存".into());
-            let _ = tx.send(Job::Settings(cfg));
+            let _ = tx.send(Job::Settings(cfg, hidden_apps));
         }
     });
     let w = main.as_weak();
@@ -295,6 +315,7 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
         slint::CloseRequestResponse::HideWindow
     });
     main.show()?;
+    let _ = reads.send(Read::PrivacyRules);
     main.invoke_refresh();
     WINDOW.with(|cell| cell.replace(Some(main)));
     Ok(())
