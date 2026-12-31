@@ -3,9 +3,82 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::ptr::null_mut;
 use windows_sys::Win32::{
     Foundation::*,
-    System::{DataExchange::*, Memory::GMEM_MOVEABLE, Ole::OleDuplicateData, Threading::*},
+    System::{DataExchange::*, Memory::*, Threading::*},
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
+
+// windows-sys 将 CreateMutexW 挂在 Win32_Security 下；此处直接声明空安全属性调用，避免修改 Cargo.lock。
+extern "system" {
+    fn CreateMutexW(
+        lp_mutex_attributes: *const core::ffi::c_void,
+        b_initial_owner: BOOL,
+        lp_name: *const u16,
+    ) -> HANDLE;
+}
+
+/// 按数据目录隔离的单实例互斥锁，防止双进程抢占 Alt+Q / Alt+W 全局热键。
+pub struct InstanceLock(HANDLE);
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.0.is_null() {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub fn single_instance(root: &Path) -> Option<InstanceLock> {
+    let hash = fuguang_core::sha256_hex(root.to_string_lossy().to_ascii_lowercase().as_bytes());
+    let name = format!("Local\\Fuguang-{}", &hash[..16]);
+    unsafe {
+        let h = CreateMutexW(null_mut(), 0, wide(&name).as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(h);
+            let win = FindWindowW(null_mut(), wide("浮光").as_ptr());
+            if !win.is_null() {
+                ShowWindow(win, SW_RESTORE);
+                SetForegroundWindow(win);
+            }
+            return None;
+        }
+        Some(InstanceLock(h))
+    }
+}
+
+unsafe fn send_key(vk: u16, key_up: bool) {
+    let input = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: MapVirtualKeyW(vk as u32, 0) as u16,
+                dwFlags: if key_up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+}
+
+/// 注入未分配的掩码键，取消 Chrome/Edge/Win32 把单独 Alt 抬起识别为激活菜单栏。
+pub fn mask_alt_menu() {
+    unsafe {
+        send_key(0xE8, false);
+        send_key(0xE8, true);
+    }
+}
+
+pub fn clipboard_text() -> Option<String> {
+    arboard::Clipboard::new()
+        .ok()
+        .and_then(|mut c| c.get_text().ok())
+        .filter(|s| !s.is_empty())
+}
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -302,14 +375,42 @@ fn window_class(target: usize) -> String {
     String::from_utf16_lossy(&name[..len as usize])
 }
 
+// 纯 Kernel32 复制标准 HGLOBAL 格式，避免 OleDuplicateData 在未初始化 COM 时失败。
+unsafe fn dup_hglobal(src: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+    let size = GlobalSize(src);
+    if size == 0 {
+        return null_mut();
+    }
+    let src_ptr = GlobalLock(src);
+    if src_ptr.is_null() {
+        return null_mut();
+    }
+    let dst = GlobalAlloc(GMEM_MOVEABLE, size);
+    if dst.is_null() {
+        GlobalUnlock(src);
+        return null_mut();
+    }
+    let dst_ptr = GlobalLock(dst);
+    if dst_ptr.is_null() {
+        GlobalFree(dst);
+        GlobalUnlock(src);
+        return null_mut();
+    }
+    std::ptr::copy_nonoverlapping(src_ptr as *const u8, dst_ptr as *mut u8, size);
+    GlobalUnlock(dst);
+    GlobalUnlock(src);
+    dst
+}
+
 unsafe fn selection(target: usize, clip: &mut arboard::Clipboard) -> Option<String> {
-    for _ in 0..50 {
-        if GetAsyncKeyState(VK_MENU as i32) >= 0 {
+    // 等待热键触发键 Q/W 松开，避免与模拟的 Ctrl+C 冲突。
+    for _ in 0..20 {
+        if GetAsyncKeyState(VK_Q as i32) >= 0 && GetAsyncKeyState(VK_W as i32) >= 0 {
             break;
         }
-        pause(6)
+        pause(6);
     }
-    if GetAsyncKeyState(VK_MENU as i32) < 0 || GetForegroundWindow() as usize != target {
+    if GetForegroundWindow() as usize != target {
         return None;
     }
     let owner = CreateWindowExW(
@@ -333,50 +434,53 @@ unsafe fn selection(target: usize, clip: &mut arboard::Clipboard) -> Option<Stri
         DestroyWindow(owner);
         return None;
     }
-    // 复制可转移的全局内存格式，跳过 GDI 句柄及应用私有格式。
+    // 仅备份标准 HGLOBAL 格式，跳过应用私有与延迟渲染格式以免阻塞或失败。
     let mut saved = vec![];
-    let mut f = 0;
-    loop {
-        f = EnumClipboardFormats(f);
-        if f == 0 {
-            break;
-        }
-        if matches!(f, 1 | 7 | 8 | 13 | 15 | 16 | 17 | 49152..=65535) {
+    for f in [1u32, 7, 8, 13, 15, 17] {
+        if IsClipboardFormatAvailable(f) != 0 {
             let src = GetClipboardData(f);
             if !src.is_null() {
-                let ptr = OleDuplicateData(src, f as u16, GMEM_MOVEABLE);
+                let ptr = dup_hglobal(src);
                 if !ptr.is_null() {
-                    saved.push((f, ptr))
+                    saved.push((f, ptr));
                 }
             }
         }
     }
     let before = GetClipboardSequenceNumber();
-    let safe = CountClipboardFormats() == 0 || !saved.is_empty();
     CloseClipboard();
     let mut text = None;
     // 备份期间如果剪贴板或前台已经变化，就不再发出组合键。
-    if safe
-        && GetForegroundWindow() as usize == target
-        && GetClipboardSequenceNumber() == before
-        && GetAsyncKeyState(VK_MENU as i32) >= 0
-    {
-        for (key, flags) in [
-            (VK_CONTROL, 0),
-            (VK_C, 0),
-            (VK_C, KEYEVENTF_KEYUP),
-            (VK_CONTROL, KEYEVENTF_KEYUP),
-        ] {
-            keybd_event(key as u8, 0, flags, 0)
+    if GetForegroundWindow() as usize == target && GetClipboardSequenceNumber() == before {
+        // 先按下 Ctrl 再抬起残余 Alt 并发送掩码键，防止浏览器把 Alt 识别为打开菜单栏。
+        send_key(VK_CONTROL, false);
+        if GetAsyncKeyState(VK_LMENU as i32) < 0 {
+            send_key(VK_LMENU, true);
         }
-        for _ in 0..28 {
+        if GetAsyncKeyState(VK_RMENU as i32) < 0 {
+            send_key(VK_RMENU, true);
+        }
+        if GetAsyncKeyState(VK_MENU as i32) < 0 {
+            send_key(VK_MENU, true);
+        }
+        pause(15);
+        send_key(VK_C, false);
+        pause(15);
+        send_key(VK_C, true);
+        send_key(VK_CONTROL, true);
+        // 放宽等待至 450ms，一旦剪贴板序号变化立即读取并退出。
+        for _ in 0..90 {
             pause(5);
             if GetClipboardSequenceNumber() != before {
                 let current = GetClipboardSequenceNumber();
-                if let Ok(v) = clip.get_text() {
-                    if !v.trim().is_empty() {
-                        text = Some(v)
+                for _ in 0..3 {
+                    if let Ok(v) = clip.get_text() {
+                        if !v.trim().is_empty() {
+                            text = Some(v);
+                        }
+                        break;
                     }
+                    pause(10);
                 }
                 if open(owner) {
                     // 用户在等待期间再次复制时保留新剪贴板。
@@ -401,7 +505,7 @@ unsafe fn selection(target: usize, clip: &mut arboard::Clipboard) -> Option<Stri
     DestroyWindow(owner);
     text
 }
-pub fn capture(target: usize, mut n: Note, dir: &Path) -> Result<Note> {
+pub fn capture(target: usize, mut n: Note, dir: &Path, fast: bool) -> Result<Note> {
     let mut clip = arboard::Clipboard::new()?;
     // 排队时切换窗口不能将新窗口的内容错误归入原来的来源。
     anyhow::ensure!(
@@ -432,9 +536,14 @@ pub fn capture(target: usize, mut n: Note, dir: &Path) -> Result<Note> {
         n.capture_method = "clipboard_image".into();
         n.image_path = Some(p);
         n.thumb_path = Some(t);
-    } else {
+    } else if fast {
+        let text = clip.get_text().unwrap_or_default();
+        anyhow::ensure!(!text.trim().is_empty(), "未检测到选区或剪贴板内容");
         n.capture_method = "clipboard_text".into();
-        n.content = clip.get_text().unwrap_or_default()
+        n.content = text;
+    } else {
+        // Alt+W 未抓到选区时不把旧剪贴板灌入正文框，保持空框供用户直接输入。
+        n.capture_method = "quick_input".into();
     }
     Ok(n)
 }
@@ -451,6 +560,16 @@ pub fn copy(n: &Note, dir: &Path) -> Result<()> {
         c.set_text(&n.content)?
     }
     Ok(())
+}
+
+#[test]
+fn single_instance_lock_blocks_duplicate_until_dropped() {
+    let dir = std::env::temp_dir().join(id());
+    let first = single_instance(&dir);
+    assert!(first.is_some());
+    assert!(single_instance(&dir).is_none());
+    drop(first);
+    assert!(single_instance(&dir).is_some());
 }
 
 #[test]

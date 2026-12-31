@@ -112,6 +112,15 @@ fn quick(n: Note, p: Option<Pixels>, s: Sender) -> Result<()> {
     u.set_body(n.content.clone().into());
     u.set_source(format!("{}    {}", n.source_app, n.source_title).into());
     u.set_pic(picture(p));
+    let focus_body = n.content.trim().is_empty() && n.image_path.is_none();
+    let weak = u.as_weak();
+    u.on_paste_clip(move || {
+        if let Some(u) = weak.upgrade() {
+            if let Some(text) = native::clipboard_text() {
+                u.set_body(text.into());
+            }
+        }
+    });
     let weak = u.as_weak();
     u.on_finish(move |save| {
         if let Some(u) = weak.upgrade() {
@@ -150,7 +159,7 @@ fn quick(n: Note, p: Option<Pixels>, s: Sender) -> Result<()> {
     slint::Timer::single_shot(Duration::ZERO, move || {
         if let Some(u) = weak.upgrade() {
             native::show(u.window(), true);
-            u.invoke_ready()
+            u.invoke_ready(focus_body)
         }
     });
     Ok(())
@@ -461,6 +470,7 @@ fn worker(
                             ..Default::default()
                         },
                         &dir,
+                        fast,
                     )?;
                     if !fast {
                         let p = pixels(&dir, n.thumb_path.as_ref());
@@ -473,9 +483,14 @@ fn worker(
                         })?;
                         return Ok(());
                     }
+                    let msg = match n.capture_method.as_str() {
+                        "selection" => "已收录选区",
+                        "clipboard_image" => "已收录剪贴板图片",
+                        _ => "未检测到选区，已收录剪贴板",
+                    };
                     n.hashtags();
                     store(&db, n)?;
-                    notify("已拾入浮光")
+                    notify(msg)
                 }
                 Job::Save(mut n) => {
                     n.hashtags();
@@ -813,6 +828,10 @@ fn main() -> Result<()> {
         .select()?;
     let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into()))
         .join("Fuguang");
+    // 同一数据目录仅允许一个实例驻留，防止双实例抢占 Alt+Q / Alt+W 热键。
+    let Some(_instance_lock) = native::single_instance(&root) else {
+        return Ok(());
+    };
     let (tx, rx) = mpsc::channel();
     let (reads, requests) = mpsc::channel();
     let (wake, pulse) = mpsc::sync_channel(1);
@@ -906,6 +925,7 @@ fn main() -> Result<()> {
     thread::spawn(move || loop {
         if let Ok(e) = GlobalHotKeyEvent::receiver().recv_timeout(Duration::from_millis(50)) {
             if e.state == HotKeyState::Pressed {
+                native::mask_alt_menu();
                 let silent = e.id == fast.id();
                 if !silent && EDITING.swap(true, Ordering::AcqRel) {
                     let _ = slint::invoke_from_event_loop(|| {
