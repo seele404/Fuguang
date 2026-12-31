@@ -164,10 +164,13 @@ pub fn row_from_note(n: Note, p: Option<Pixels>, reason: String, no_ocr_hint: bo
     let has_title = !n.source_title.is_empty();
     let selected = SELECTED_IDS.lock().unwrap().contains(&n.id);
     let safe_url = n.safe_display_url().unwrap_or_default();
+    let (heading, preview) = fuguang_core::rich::card_preview(&n.content);
     let meta = format_meta(&n);
     Row {
         key: n.id.into(),
         body: n.content.into(),
+        heading: heading.into(),
+        preview: preview.into(),
         meta: meta.into(),
         tags: n
             .tags
@@ -270,10 +273,29 @@ pub fn worker(root: PathBuf, rx: mpsc::Receiver<Read>) -> Result<()> {
                         if !u.window().is_visible() {
                             return;
                         }
+                        let has_style = fuguang_core::rich::has_markdown_styling(&n.content);
+                        let blocks: Vec<StyledBlock> = if has_style {
+                            fuguang_core::rich::parse_rich_blocks(&n.content)
+                                .into_iter()
+                                .map(|b| StyledBlock {
+                                    kind: b.kind.into(),
+                                    prefix: b.prefix.into(),
+                                    text: b.text.into(),
+                                    bold: b.bold,
+                                    italic: b.italic,
+                                    mono: b.mono,
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                         let row = row_from_note(n, None, String::new(), false);
                         u.set_detail_body(row.body.clone());
                         u.set_detail_comment(row.comment.clone());
                         u.set_detail_tags(row.tags.clone());
+                        u.set_detail_has_style(has_style);
+                        u.set_detail_editing(!has_style);
+                        u.set_detail_blocks(ModelRc::new(VecModel::from(blocks)));
                         u.set_detail_row(row);
                         u.set_detail_pic(picture(p));
                         u.set_detail_open(true);

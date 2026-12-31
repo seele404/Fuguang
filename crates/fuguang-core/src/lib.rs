@@ -7,6 +7,7 @@ pub mod crypto;
 pub mod mcp;
 pub mod pack;
 pub mod review;
+pub mod rich;
 pub mod search;
 pub use crypto::{sha256_hex, sync_cursor_key};
 

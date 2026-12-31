@@ -97,7 +97,8 @@ component Field inherits Rectangle{
  input-type:root.secret ? password : text;
  edited=>{root.edit(self.text)}accepted=>{root.enter()}}
 }
-export struct Row { key:string, body:string, meta:string, tags:string, comment:string, pic:image, has:bool, archived:bool, has-title:bool, local-only:bool, reason:string, no-ocr-hint:bool, selected:bool, safe-url:string }
+export struct StyledBlock { kind:string, prefix:string, text:string, bold:bool, italic:bool, mono:bool }
+export struct Row { key:string, body:string, heading:string, preview:string, meta:string, tags:string, comment:string, pic:image, has:bool, archived:bool, has-title:bool, local-only:bool, reason:string, no-ocr-hint:bool, selected:bool, safe-url:string }
 export struct NearRow { key:string, body:string, meta:string, delta:string }
 export struct ScopeRow { id:string, label:string, detail:string, active:bool }
 export component Quick inherits Window {
@@ -168,6 +169,9 @@ export component Main inherits Window{
  in-out property<bool> detail-open;
  in-out property<Row> detail-row;
  in-out property<string> detail-body;
+ in-out property<[StyledBlock]> detail-blocks;
+ in-out property<bool> detail-has-style;
+ in-out property<bool> detail-editing;
  in-out property<image> detail-pic;
  in-out property<string> detail-comment;
  in-out property<string> detail-tags;
@@ -204,7 +208,7 @@ export component Main inherits Window{
  }
  function open-detail(r:Row) {
     detail-row=r; detail-body=r.body; detail-pic=r.pic; detail-comment=r.comment; detail-tags=r.tags;
-    detail-tip=""; detail-open=true; keys.focus();
+    detail-has-style=false; detail-editing=true; detail-tip=""; detail-open=true; keys.focus();
     root.action("detail", r.key, "", "");
  }
  public function clamp-pos(){pos=max(0,min(pos,rows.length - 1));switching=false;}
@@ -410,11 +414,17 @@ export component Main inherits Window{
                       TouchArea{mouse-cursor:pointer;clicked=>{root.action("image",row.key,"","")}}
                    }
                    Rectangle{clip:true;
-                      Txt{width:parent.width;height:parent.height;text:row.body;wrap:word-wrap;font-size:15.5px;vertical-alignment:top;color:Ink.fg;}
+                      VerticalLayout{spacing:4px;
+                         if row.heading!="":Txt{text:row.heading;font-size:16px;font-weight:600;color:Ink.fg;height:22px;}
+                         Txt{text:row.preview;wrap:word-wrap;font-size:row.heading!=""?14.5px:15.5px;vertical-alignment:top;color:Ink.fg;}
+                      }
                    }
                 }
                 if !row.has:Rectangle{clip:true;
-                   Txt{width:parent.width;height:parent.height;text:row.body;wrap:word-wrap;font-size:15.5px;vertical-alignment:top;color:Ink.fg;}
+                   VerticalLayout{spacing:4px;
+                      if row.heading!="":Txt{text:row.heading;font-size:16px;font-weight:600;color:Ink.fg;height:22px;}
+                      Txt{text:row.preview;wrap:word-wrap;font-size:row.heading!=""?14.5px:15.5px;vertical-alignment:top;color:Ink.fg;}
+                   }
                 }
                 // 批注独立高亮展示，保存后在卡片上立刻清晰可见。
                 if row.comment!="":Rectangle{height:30px;border-radius:8px;background:Ink.accent.transparentize(0.90);
@@ -509,7 +519,45 @@ export component Main inherits Window{
                 Image{width:parent.width;height:parent.height;source:root.detail-pic;image-fit:contain;}
                 TouchArea{mouse-cursor:pointer;clicked=>{root.action("image",root.detail-row.key,"","");}}
             }
-            Rectangle{
+            if root.detail-has-style && !root.detail-editing:Rectangle{
+                background:Ink.bg.transparentize(0.45);
+                border-radius:12px;
+                border-width:1px;
+                border-color:Ink.line;
+                ScrollView{viewport-width:self.visible-width;
+                    VerticalLayout{padding:14px;spacing:8px;
+                        for blk in root.detail-blocks:Rectangle{
+                            background:blk.kind=="code" ? Ink.panel : blk.kind=="quote" ? Ink.accent.transparentize(0.92) : transparent;
+                            border-radius:blk.kind=="code" || blk.kind=="quote" ? 8px : 0px;
+                            border-width:blk.kind=="code" ? 1px : 0px;
+                            border-color:Ink.line;
+                            if blk.kind=="quote":Rectangle{x:0px;y:6px;width:3px;height:parent.height - 12px;border-radius:1.5px;background:Ink.accent;}
+                            HorizontalLayout{
+                                padding-left:blk.kind=="quote" ? 12px : blk.kind=="code" ? 10px : 0px;
+                                padding-right:blk.kind=="code" ? 10px : 0px;
+                                padding-top:blk.kind=="code" || blk.kind=="quote" ? 6px : 0px;
+                                padding-bottom:blk.kind=="code" || blk.kind=="quote" ? 6px : 0px;
+                                spacing:8px;
+                                if blk.kind=="list":Txt{width:20px;text:blk.prefix;color:Ink.accent;font-weight:600;vertical-alignment:top;}
+                                TextInput{
+                                    text:blk.text;
+                                    read-only:true;
+                                    single-line:false;
+                                    wrap:word-wrap;
+                                    font-family:blk.mono ? "Consolas" : "Microsoft YaHei UI";
+                                    font-size:blk.kind=="h1" ? 20px : blk.kind=="h2" ? 18px : blk.kind=="h3" ? 16px : blk.mono ? 13.5px : 15.5px;
+                                    font-weight:blk.bold ? 700 : 400;
+                                    font-italic:blk.italic;
+                                    color:Ink.fg;
+                                    selection-background-color:Ink.accent.transparentize(0.72);
+                                    selection-foreground-color:Ink.fg;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !root.detail-has-style || root.detail-editing:Rectangle{
                 background:Ink.bg.transparentize(0.45);
                 border-radius:12px;
                 border-width:1px;
@@ -546,6 +594,9 @@ export component Main inherits Window{
                 Btn{width:62px;active:root.detail-row.local-only;label:"仅本机";
                     hover-changed(h)=>{root.detail-tip = h ? "仅本机：开启后不同步云端、不导出备份、不开放给外部 AI" : "";}
                     hit=>{root.action("local_only",root.detail-row.key,"","");}}
+                if root.detail-has-style:Btn{width:78px;active:root.detail-editing;label:root.detail-editing?"样式预览":"编辑正文";
+                    hover-changed(h)=>{root.detail-tip = h ? (root.detail-editing?"样式预览：切换回按标题/引用/代码排版的只读可选中视图":"编辑正文：切换到源码编辑模式，修改后点「保存」") : "";}
+                    hit=>{root.detail-editing=!root.detail-editing;}}
                 Rectangle{}
                 if root.detail-row.has:Btn{width:76px;label:"复制图片";
                     hover-changed(h)=>{root.detail-tip = h ? "复制图片：将原图重新复制到系统剪贴板" : "";}

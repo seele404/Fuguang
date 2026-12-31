@@ -501,26 +501,32 @@ fn parse_html_source_url(raw: &[u8]) -> Option<String> {
     None
 }
 
-unsafe fn read_clipboard_html_url(owner: HWND) -> Option<String> {
+const MAX_HTML_CLIP_BYTES: usize = 2 * 1024 * 1024;
+
+unsafe fn read_clipboard_html(owner: HWND) -> (Option<String>, Option<String>) {
     let fmt = RegisterClipboardFormatW(wide("HTML Format").as_ptr());
     if fmt == 0 || IsClipboardFormatAvailable(fmt) == 0 || !open(owner) {
-        return None;
+        return (None, None);
     }
     let mut url = None;
+    let mut styled = None;
     let h = GetClipboardData(fmt);
     if !h.is_null() {
         let size = GlobalSize(h);
         if size > 0 {
             let ptr = GlobalLock(h);
             if !ptr.is_null() {
-                let slice = std::slice::from_raw_parts(ptr as *const u8, size.min(2048));
+                let slice =
+                    std::slice::from_raw_parts(ptr as *const u8, size.min(MAX_HTML_CLIP_BYTES));
                 url = parse_html_source_url(slice);
+                styled = fuguang_core::rich::html_fragment_to_markdown(slice)
+                    .filter(|md| fuguang_core::rich::has_markdown_styling(md));
                 GlobalUnlock(h);
             }
         }
     }
     CloseClipboard();
-    url
+    (url, styled)
 }
 
 unsafe fn read_clipboard_hdrop_image(owner: HWND) -> Option<(image::DynamicImage, String)> {
@@ -770,7 +776,7 @@ unsafe fn selection(target: usize, clip: &mut arboard::Clipboard) -> Option<Sele
             pause(5);
             if GetClipboardSequenceNumber() != guard.before {
                 let current = GetClipboardSequenceNumber();
-                let url = read_clipboard_html_url(guard.owner);
+                let (url, styled) = read_clipboard_html(guard.owner);
                 for _ in 0..3 {
                     if let Ok(im) = clip.get_image() {
                         if let Some(rgba) = image::RgbaImage::from_raw(
@@ -791,7 +797,10 @@ unsafe fn selection(target: usize, clip: &mut arboard::Clipboard) -> Option<Sele
                     }
                     if let Ok(v) = clip.get_text() {
                         if !v.trim().is_empty() {
-                            selected = Some(Selected::Text { text: v, url });
+                            selected = Some(Selected::Text {
+                                text: styled.unwrap_or(v),
+                                url,
+                            });
                         }
                         break;
                     }
@@ -880,7 +889,7 @@ unsafe fn read_fresh_clipboard_image(
         null_mut(),
     );
     let url = if !owner.is_null() {
-        read_clipboard_html_url(owner)
+        read_clipboard_html(owner).0
     } else {
         None
     };
