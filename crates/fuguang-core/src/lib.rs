@@ -87,6 +87,8 @@ impl Note {
                 None
             }
         });
+        self.content = self.content.replace("\r\n", "\n").replace('\r', "\n");
+        self.reflection = self.reflection.replace("\r\n", "\n").replace('\r', "\n");
         self.note_type = match (self.image_path.is_some(), self.content.trim().is_empty()) {
             (true, true) => "image",
             (true, false) => "mixed",
@@ -685,5 +687,17 @@ fn privacy_rules_ops_and_safe_display_url() -> Result<()> {
     db.record_op("op-123", &n.id)?;
     assert_eq!(db.lookup_op("op-123")?.unwrap().id, n.id);
     assert!(db.lookup_op("missing")?.is_none());
+
+    let crlf = db.save(
+        Note {
+            content: "第一行\r\n第二行\r第三行".into(),
+            reflection: "批注A\r\n批注B".into(),
+            ..Default::default()
+        },
+        true,
+        false,
+    )?;
+    assert_eq!(crlf.content, "第一行\n第二行\n第三行");
+    assert_eq!(crlf.reflection, "批注A\n批注B");
     Ok(())
 }

@@ -545,29 +545,10 @@ fn worker(
                     let key_cmp = updated.id.clone();
                     on_main(move |u| {
                         if u.get_detail_open() && u.get_detail_row().key == key_cmp.as_str() {
-                            let has_style =
-                                fuguang_core::rich::has_markdown_styling(&updated.content);
-                            let blocks: Vec<StyledBlock> = if has_style {
-                                fuguang_core::rich::parse_rich_blocks(&updated.content)
-                                    .into_iter()
-                                    .map(|b| StyledBlock {
-                                        kind: b.kind.into(),
-                                        prefix: b.prefix.into(),
-                                        text: b.text.into(),
-                                        bold: b.bold,
-                                        italic: b.italic,
-                                        mono: b.mono,
-                                    })
-                                    .collect()
-                            } else {
-                                Vec::new()
-                            };
                             let row = library::row_from_note(updated, None, String::new(), false);
                             u.set_detail_body(row.body.clone());
                             u.set_detail_comment(row.comment.clone());
                             u.set_detail_tags(row.tags.clone());
-                            u.set_detail_has_style(has_style);
-                            u.set_detail_blocks(ModelRc::new(VecModel::from(blocks)));
                             u.set_detail_row(row);
                         }
                     });
@@ -941,7 +922,11 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
             match a.as_str() {
                 "drag" => native::drag(win),
                 "min" => win.set_minimized(true),
-                "max" => win.set_maximized(!win.is_maximized()),
+                "max" => {
+                    let next = !win.is_maximized();
+                    win.set_maximized(next);
+                    u.set_maximized(next);
+                }
                 _ => {
                     let _ = u.hide();
                     WINDOW.with(|cell| cell.replace(None));
