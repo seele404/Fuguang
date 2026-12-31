@@ -2,6 +2,12 @@
 
 Windows 原生速记与复盘，配套自托管服务和手机 PWA。单用户，默认仅在本机存储。
 
+## 给产品设计者与 AI 协作者
+
+开始迭代前先读 [AGENTS.md](AGENTS.md)。下面是 v2 设计与提示词，功能状态以当前代码和实际验证为准。没有自动读取仓库说明的助手，请把 [接手提示词 A](docs/v2/06-prompts.md) 与相关文件一同提供给它。
+
+[产品纲领](docs/v2/01-product.md) · [收录与复盘](docs/v2/02-experience.md) · [外部 AI 与 MCP](docs/v2/03-memory.md) · [工程路线](docs/v2/04-engineering.md) · [决策与验收](docs/v2/05-decisions.md) · [提示词库](docs/v2/06-prompts.md)
+
 ## PowerShell
 
 克隆仓库后在根目录执行。首次编译需要 Rust stable 和可用的 Windows C 工具链，后续自动复用 Cargo 缓存。
