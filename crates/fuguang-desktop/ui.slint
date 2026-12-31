@@ -87,6 +87,8 @@ component WinBtn inherits Rectangle {
 component Btn inherits Rectangle {
  in property<string> label;
  in property<bool> active;
+ in property<bool> outlined;
+ in property<bool> danger;
  in property<int> font-px: 13;
  out property<bool> hovered: touch.has-hover;
  callback hit();
@@ -94,9 +96,20 @@ component Btn inherits Rectangle {
  changed hovered => { root.hover-changed(self.hovered); }
  min-height: 30px; min-width: 30px;
  border-radius: 8px;
- background: active ? Ink.accent.transparentize(0.88) : touch.has-hover ? Ink.line : transparent;
+ border-width: outlined && !active ? 1px : 0px;
+ border-color: touch.has-hover ? Ink.accent.transparentize(0.45) : Ink.line;
+ background: active ? Ink.accent.transparentize(0.88)
+           : touch.has-hover ? (danger ? #c94a4a1c : Ink.line)
+           : transparent;
  animate background { duration: 135ms; }
- Txt {text:root.label; font-size: root.font-px * 1px; horizontal-alignment:center; color: root.active || touch.has-hover ? Ink.accent : Ink.dim;}
+ Txt {
+    text: root.label;
+    font-size: root.font-px * 1px;
+    horizontal-alignment: center;
+    color: root.active ? Ink.accent
+         : touch.has-hover ? (root.danger ? #c94a4a : Ink.accent)
+         : Ink.dim;
+ }
  touch:=TouchArea{mouse-cursor:pointer;clicked=>{root.hit()}}
 }
 component Field inherits Rectangle{
@@ -216,7 +229,7 @@ export component Main inherits Window{
  in-out property<string> zone-left-action: "select";
  in-out property<string> zone-mid-action: "detail";
  in-out property<string> zone-right-action: "archive";
- in-out property<int> card-base-height: 136;
+ in-out property<int> card-base-height: 116;
  private property<string> detail-tip;
  private property<bool> search-editing;
  in-out property<string> list-undo-msg;
@@ -342,8 +355,8 @@ export component Main inherits Window{
  }
  public function clamp-pos(){pos=max(0,min(pos,rows.length - 1));switching=false;}
  // 只画在工具栏下方的右侧留白，图片本身不参与鼠标命中。
- if root.illustrated:Image{source:root.art;width:min(320px,parent.width * 0.34);height:self.width / 3;
-    x:parent.width - self.width;y:54px;image-fit:contain;opacity:Ink.shade?0.44:Ink.pink?0.80:0.88;}
+ if root.illustrated:Image{source:root.art;width:min(250px,parent.width * 0.24);height:self.width / 3;
+    x:parent.width - self.width;y:44px;image-fit:contain;opacity:Ink.shade?0.44:Ink.pink?0.84:0.90;}
  forward-focus:keys;
  keys:=FocusScope{
  key-pressed(e)=>{
@@ -404,61 +417,63 @@ export component Main inherits Window{
     Btn{width:54px;y:(parent.height - 30px)/2;height:30px;active:!root.settings && root.mode=="stage" && root.query=="";label:"画册";hit=>{root.enter-stage();}}
     Btn{width:54px;y:(parent.height - 30px)/2;height:30px;active:!root.settings && (root.mode=="list" || root.query!="");label:"列表";hit=>{root.enter-list();}}
     Btn{width:54px;y:(parent.height - 30px)/2;height:30px;active:!root.settings && root.mode=="review" && root.query=="";label:"旧光";hit=>{root.begin-review();}}
-    Rectangle{width:6px;}
-    search-field:=Field{width:220px;y:(parent.height - 32px)/2;height:32px;radius:16px;font-px:13;value<=>root.query;hint:"搜词、上周、手机拍的…";
+    TouchArea{horizontal-stretch:1;pointer-event(e)=>{if(e.kind==PointerEventKind.down && e.button==PointerEventButton.left){root.system("drag");}}}
+    search-field:=Field{width:236px;y:(parent.height - 32px)/2;height:32px;radius:16px;font-px:13;value<=>root.query;hint:"搜词、上周、手机拍的…";
        changed editing => { root.search-editing = self.editing; }
        edit(v)=>{root.ignore-time=false;root.ignore-device=false;root.ignore-image=false;root.page=0;root.feed-y=0px;root.refresh()}}
-    TouchArea{pointer-event(e)=>{if(e.kind==PointerEventKind.down && e.button==PointerEventButton.left){root.system("drag");}}}
-    Btn{width:68px;y:(parent.height - 30px)/2;height:30px;label:"+ 记一句";hit=>{root.quick-action("new");}}
+    TouchArea{horizontal-stretch:1;pointer-event(e)=>{if(e.kind==PointerEventKind.down && e.button==PointerEventButton.left){root.system("drag");}}}
+    Btn{width:78px;y:(parent.height - 30px)/2;height:30px;outlined:true;label:"+ 记一句";hit=>{root.quick-action("new");}}
     Btn{width:48px;y:(parent.height - 30px)/2;height:30px;active:root.settings;label:"设置";hit=>{root.flush-stage();root.settings=!root.settings;}}
     WinBtn{kind:"min";hit=>{root.system("min")}}
     WinBtn{kind:"max";restored:root.maximized;hit=>{root.system("max")}}
     WinBtn{kind:"close";hit=>{root.system("hide")}}
  }
+ // 所有主视图叠放在同一个弹性内容容器内，避免隐藏视图占掉窗口高度。
+ Rectangle{vertical-stretch:1;background:transparent;
  // 居中轻量设置页
- if root.settings:ScrollView{viewport-width:self.visible-width;HorizontalLayout{
+ if root.settings:ScrollView{x:0;y:0;width:parent.width;height:parent.height;viewport-width:self.visible-width;HorizontalLayout{
     Rectangle{}
-    VerticalLayout{max-width:740px;horizontal-stretch:1;padding-top:16px;padding-bottom:28px;spacing:14px;
-       HorizontalLayout{height:36px;
+    VerticalLayout{max-width:740px;horizontal-stretch:1;padding-top:10px;padding-bottom:20px;spacing:10px;
+       HorizontalLayout{height:34px;
           Txt{text:"设置";font-size:20px;font-weight:600;}
           Txt{text:root.state;color:Ink.dim;font-size:12px;horizontal-alignment:right;}
           Btn{width:84px;label:"返回  Esc";hit=>{root.settings=false;}}
        }
-       Txt{text:"外观主题（立即生效，仅保存在本机）";font-size:15px;height:26px;}
-       HorizontalLayout{height:46px;spacing:10px;
+       Txt{text:"外观主题（立即生效，仅保存在本机）";font-size:14px;height:22px;}
+       HorizontalLayout{height:44px;spacing:10px;
           for item in [
              {name:"晨纸海棠",base:#fcf8f4,tint:#b86470},
              {name:"夜墨白梅",base:#101413,tint:#acccb3},
              {name:"窗外树影",base:#f8f7f3,tint:#456037}
           ]:Swatch{name:item.name;base:item.base;tint:item.tint;choose(n)=>{root.choose-theme(n);}}
        }
-       HorizontalLayout{height:46px;spacing:10px;
+       HorizontalLayout{height:44px;spacing:10px;
           for item in [
              {name:"秋夜银杏",base:#101528,tint:#f1ba65},
              {name:"纯净深色",base:#0f1115,tint:#c6e3ba},
              {name:"纯净浅色",base:#f7f6f2,tint:#356345}
           ]:Swatch{name:item.name;base:item.base;tint:item.tint;choose(n)=>{root.choose-theme(n);}}
        }
-       HorizontalLayout{height:36px;spacing:10px;
+       HorizontalLayout{height:34px;spacing:10px;
           Btn{width:256px;active:root.local-ocr;label:root.local-ocr?"本地图片离线识别（OCR）：开":"本地图片离线识别（OCR）：关";
              hit=>{root.local-ocr=!root.local-ocr;root.toggle-ocr(root.local-ocr);}}
           Txt{text:"Windows 内置离线引擎，不联网，关闭后零后台占用";color:Ink.dim;font-size:12px;}
        }
-       Txt{text:"连接与备份";font-size:16px;height:30px;}
-       Txt{text:"服务器地址";height:22px;color:Ink.dim;font-size:13px;}Field{height:40px;value<=>root.url;hint:"http://127.0.0.1:8787";}
-       Txt{text:"Bearer Token";height:22px;color:Ink.dim;font-size:13px;}Field{height:40px;value<=>root.token;secret:true;}
-       Txt{text:"Markdown 自动备份目录";height:22px;color:Ink.dim;font-size:13px;}Field{height:40px;value<=>root.folder;hint:"本地或坚果云文件夹";}
-       Btn{height:40px;active:true;label:"保存并立即同步";hit=>{root.persist()}}
-       Btn{height:34px;active:root.advanced-settings;
+       Txt{text:"连接与备份";font-size:15px;height:24px;}
+       Txt{text:"服务器地址";height:18px;color:Ink.dim;font-size:12px;}Field{height:36px;value<=>root.url;hint:"http://127.0.0.1:8787";}
+       Txt{text:"Bearer Token";height:18px;color:Ink.dim;font-size:12px;}Field{height:36px;value<=>root.token;secret:true;}
+       Txt{text:"Markdown 自动备份目录";height:18px;color:Ink.dim;font-size:12px;}Field{height:36px;value<=>root.folder;hint:"本地或坚果云文件夹";}
+       Btn{height:36px;active:true;label:"保存并立即同步";hit=>{root.persist()}}
+       Btn{height:32px;active:root.advanced-settings;
           label:root.advanced-settings?"▾ 收起高级设置":"▸ 展开高级设置（卡片区域规划 / 隐私 / 复盘 / MCP）";
           hit=>{root.advanced-settings=!root.advanced-settings;}}
-       if root.advanced-settings:VerticalLayout{spacing:14px;
+       if root.advanced-settings:VerticalLayout{spacing:12px;
           HorizontalLayout{height:34px;spacing:10px;
              Txt{text:"列表卡片区域规划（拖动分割线调宽度/高度，点击区块切换动作）";font-size:15px;}
              Btn{width:108px;label:"恢复默认规划";hit=>{
                 root.zone-left-pct=10; root.zone-right-pct=10;
                 root.zone-left-action="select"; root.zone-mid-action="detail"; root.zone-right-action="archive";
-                root.card-base-height=136; root.save-layout();
+                root.card-base-height=116; root.save-layout();
              }}
           }
           Rectangle{height:root.card-base-height * 1px + 18px;background:transparent;
@@ -573,11 +588,12 @@ export component Main inherits Window{
  }}
  // 默认首页与旧光共用居中单卡舞台：安静、完整、大留白。
  VerticalLayout{
+    x:0;y:0;width:parent.width;height:parent.height;
     visible: root.show-stage;
-    padding-top:26px;padding-bottom:28px;padding-left:36px;padding-right:36px;spacing:10px;
+    padding-top:root.illustrated?62px:28px;padding-bottom:32px;padding-left:36px;padding-right:36px;spacing:10px;
     if root.mode=="stage" && root.list-undo-msg!="":HorizontalLayout{height:36px;
        Rectangle{}
-       Rectangle{max-width:760px;horizontal-stretch:1;height:36px;border-radius:10px;background:Ink.panel;border-width:1px;border-color:Ink.accent.transparentize(0.5);
+       Rectangle{max-width:720px;horizontal-stretch:1;height:36px;border-radius:10px;background:Ink.panel;border-width:1px;border-color:Ink.accent.transparentize(0.5);
           HorizontalLayout{padding-left:14px;padding-right:8px;spacing:8px;
              Txt{text:root.list-undo-msg;color:Ink.fg;font-size:13px;}
              Btn{width:96px;active:true;label:"撤销  Ctrl+Z";hit=>{root.list-undo();}}
@@ -589,7 +605,7 @@ export component Main inherits Window{
     HorizontalLayout{
        Rectangle{}
        Rectangle{
-          max-width:780px;
+          max-width:720px;
           horizontal-stretch:1;
           background:Ink.panel;
           border-radius:24px;
@@ -684,7 +700,7 @@ export component Main inherits Window{
                 if root.mode=="stage":Btn{width:78px;label:root.current.archived?"恢复待复盘":"归档留存";
                    hover-changed(h)=>{root.stage-tip = h ? (root.current.archived?"放回「待复盘」":"移出「待复盘」留存") : "";}
                    hit=>{root.flush-stage();root.action(root.current.archived?"恢复":"归档",root.current-id,"","");}}
-                if root.mode=="stage":Btn{width:52px;label:"移除";
+                if root.mode=="stage":Btn{width:52px;danger:true;label:"移除";
                    hover-changed(h)=>{root.stage-tip = h ? "移除此卡片（可点顶部撤销或 Ctrl+Z）" : "";}
                    hit=>{root.flush-stage();root.action("删除",root.current-id,"","");}}
                 if root.mode=="review":Btn{width:102px;label:"Space  再见";
@@ -693,7 +709,7 @@ export component Main inherits Window{
                 if root.mode=="review":Btn{width:76px;label:"E  留存";
                    hover-changed(h)=>{root.stage-tip = h ? "归档留存，随时可搜回" : "";}
                    hit=>{root.flush-stage();root.review-action("archive",root.current-id);keys.focus();}}
-                if root.mode=="review":Btn{width:76px;label:"D  移除";
+                if root.mode=="review":Btn{width:76px;danger:true;label:"D  移除";
                    hover-changed(h)=>{root.stage-tip = h ? "软删除（可按 Ctrl+Z 撤销）" : "";}
                    hit=>{root.flush-stage();root.review-action("delete",root.current-id);keys.focus();}}
                 if root.mode=="review" && root.can-undo:Btn{width:96px;label:"Ctrl+Z 撤销";
@@ -710,19 +726,20 @@ export component Main inherits Window{
  }
  // 轻量列表 / 搜索视图（无侧栏，单行极简筛选条）
  if root.show-list:VerticalLayout{
-    padding-left:28px;padding-right:28px;padding-top:10px;padding-bottom:14px;spacing:10px;
+    x:0;y:0;width:parent.width;height:parent.height;
+    padding-left:28px;padding-right:28px;padding-top:root.illustrated?28px:12px;padding-bottom:16px;spacing:12px;
     if root.query=="":HorizontalLayout{height:32px;spacing:6px;
-       for item in ["全部","待复盘","已归档"]:Btn{width:74px;label:item=="全部"?"最近收录":item;active:root.filter==item;hit=>{root.select-page(item)}}
-       Rectangle{width:4px;}
-       Btn{width:116px;active:root.is-source-filter(root.filter);
+       for item in ["全部","待复盘","已归档"]:Btn{width:76px;label:item=="全部"?"最近收录":item;active:root.filter==item;hit=>{root.select-page(item)}}
+       Rectangle{width:6px;}
+       Btn{width:110px;outlined:true;active:root.is-source-filter(root.filter);
           label:root.is-source-filter(root.filter)?"来源: "+root.filter:"来源: 全部";
           hit=>{root.select-page(root.next-source-filter(root.filter));}}
-       if root.labels.length > 0:ScrollView{horizontal-scrollbar-policy:always-off;vertical-scrollbar-policy:always-off;
-          HorizontalLayout{spacing:6px;
-             for t in root.labels:Btn{label:"#"+t;active:root.filter=="#"+t;hit=>{root.select-page("#"+t)}}
-          }
+       if root.labels.length > 0:Rectangle{width:6px;}
+       if root.labels.length > 0:HorizontalLayout{spacing:6px;horizontal-stretch:0;
+          for t in root.labels:Btn{min-width:54px;horizontal-stretch:0;label:"#"+t;active:root.filter=="#"+t;hit=>{root.select-page("#"+t)}}
        }
-       Rectangle{}
+       Rectangle{horizontal-stretch:1;}
+       if root.illustrated:Rectangle{width:220px;}
     }
     if root.time-chip!="" || root.device-chip!="" || root.image-chip:HorizontalLayout{height:30px;spacing:8px;
        if root.time-chip!="":Btn{label:"时间: "+root.time-chip+"  ×";active:true;hit=>{root.ignore-time=true;root.page=0;root.refresh();}}
@@ -884,6 +901,7 @@ export component Main inherits Window{
        Btn{width:72px;visible:root.more;label:"下一页";hit=>{root.page+=1;root.feed-y=0px;root.refresh();}}
        Rectangle{}
     }
+ }
  }
  }
  // 列表卡片详情弹层：正文以 Markdown 直接展示并自动保存。

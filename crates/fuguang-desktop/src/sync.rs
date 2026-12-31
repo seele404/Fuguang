@@ -19,7 +19,7 @@ fn default_right_action() -> String {
     "archive".into()
 }
 fn default_card_height() -> i32 {
-    136
+    116
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -471,7 +471,7 @@ fn layout_config_defaults_and_clamps() {
     assert_eq!(legacy.zone_left_action, "select");
     assert_eq!(legacy.zone_mid_action, "detail");
     assert_eq!(legacy.zone_right_action, "archive");
-    assert_eq!(legacy.card_base_height, 136);
+    assert_eq!(legacy.card_base_height, 116);
 
     let mut invalid = Config {
         zone_left_pct: 45,
