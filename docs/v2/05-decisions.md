@@ -77,3 +77,21 @@
 > 数据范围、失败回退、撤销与迁移方式  
 > 实测证据、未验证之处、什么结果会让我们改主意  
 > 谁明确确认了什么，哪些仍只是助手的建议
+
+---
+
+### 2026-12-31 / 已实现（待真机验收） / `bbcffb7..f7a3f23`
+
+- **受阻点与证据**：无边框标题栏直接投递 `WM_NCLBUTTONDOWN(HTCAPTION)` 绕过了 `winit::drag_window`，Windows 模态拖动循环吞掉 `WM_LBUTTONUP`，导致 Slint 鼠标抓捕永久卡在标题栏；同时原实现缺少墓碑保护、幂等收录、明文游标键脱敏、统一检索、有限复盘与有界外发出口。
+- **方案与取舍**：不新增任何 Crate（`--locked` 通过），分 6 个切片落地：
+  - `bbcffb7`：标题栏左键限定 + Win32 WndProc 钩子补发 `WM_LBUTTONUP`（兼容左右手鼠标与多屏负坐标）。
+  - `3fcb318`：`crypto.rs` SHA-256 游标键脱敏迁移、`PRAGMA busy_timeout=5000`、`notes.created_at` 渐进迁移与索引、墓碑防复活（仅显式恢复）、`local_only` 隔离同步/导出、应用标题屏蔽规则、`POST /notes` 与 `POST /upload` 幂等键、手机端来源拆分（`mobile_image` / `mobile_text`）与 honest retry 提示。
+  - `15b7b9e`：`search.rs` 统一检索与 `notes_created` 索引排序、可移除自然语言筛选标签、零结果放宽按钮、「看看当时」±20 分钟同设备邻近查询、卡片「去标题」「本机」操作与设置页标题屏蔽应用配置。
+  - `f3abfbd`：`review.rs` 确定性 5 条有限复盘快照（至多 2 条到期「再见」+ 2 条近期 + 1 条 14 天前旧项）、7 天曝光冷却与消费、版本校验撤销（`Space`/`E`/`D`/`N`/`Ctrl+Z`），后台同步不刷掉当前轮次。
+  - `318e662`：`pack.rs` 多选静态资料包（「带走这几条」），与长期 YAML 备份分离，默认略去批注/来源/日期/链接/图片与 OCR，预览与复制/导出共用冻结快照并在输出前复核版本。
+  - `f7a3f23`：`mcp.rs` 本地只读 MCP stdio 模式（`--mcp --scope <id>`），仅暴露 `search_notes` / `read_notes` / `nearby_notes`，SQL 层前置范围过滤、会话句柄与累计预算、均匀 `unavailable` 错误响应，以及设置页授权范围列表与一键撤销。
+- **数据范围与退路**：新增表均为 `IF NOT EXISTS` 渐进扩展，旧库可原地升级；所有新能力关闭外部 AI 或断网时仍可独立完成收录、检索、批注与导出；若任意功能不合预期，可按对应提交单独回退。
+- **实测证据**（均在隔离 `target\verify` 与临时数据目录中执行，未改动用户正在运行的进程）：
+  - `cargo test --workspace --locked`：22/22 通过（`fuguang-core` 13、`storage.rs` 2、`fuguang-desktop` 6、`fuguang-server` 1，覆盖 `S1/S2/R1/R3/R4/A1/A2/A3` 核心负例与 `EXPLAIN QUERY PLAN` 索引检查）。
+  - 隔离 release 端到端：`PWA_CORE_BYTES=6344`（< 40 KB）；桌面单 exe `16527872` B，服务单 exe `7852032` B；`POST /notes` 与 `POST /upload` 幂等与 WebP 通过（`ServerWS≈19.0 MiB`）；托盘模式无主窗并在 `493 ms` 完成同步与 Markdown 导出（`TrayWS≈18.7 MiB`）；主窗口 `563 ms` 出现且拖拽后点击最大化按钮 `IsZoomed=True`（`DesktopWS≈171.8 MiB`）；GUI 子系统 `--mcp` stdio 管道 3 条 JSON-RPC 响应并退出码 `0`。
+- **未验证之处**：真实实体鼠标跨屏/150% DPI 拖拽、中文输入法组词实机按键、真实 Android/iPhone 分享安装、Linux 1 核 1G 内存峰值与 RSS。上述提案仍待真实使用反馈决定是否保留或调整。
