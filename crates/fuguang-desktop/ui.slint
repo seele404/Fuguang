@@ -119,7 +119,7 @@ export component Main inherits Window{
  VerticalLayout{
  HorizontalLayout{height:54px;padding-left:22px;padding-right:10px;spacing:4px;
  Txt{text:"浮  光";font-size:18px;color:Ink.accent;width:90px;}
- TouchArea{pointer-event(e)=>{if(e.kind==PointerEventKind.down){root.system("drag");}}}
+ TouchArea{pointer-event(e)=>{if(e.kind==PointerEventKind.down && e.button==PointerEventButton.left){root.system("drag");}}}
  Btn{width:48px;label:Ink.light?"夜":"昼";hit=>{Ink.light=!Ink.light;root.persist();}}
  Btn{width:44px;label:"—";hit=>{root.system("min")}}
  Btn{width:44px;label:"□";hit=>{root.system("max")}}

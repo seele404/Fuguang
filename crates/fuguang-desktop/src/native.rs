@@ -18,10 +18,115 @@ fn hwnd(w: &slint::Window) -> HWND {
     }
     null_mut()
 }
+#[derive(Clone, Copy)]
+struct DragHook {
+    prev: isize,
+    pending: bool,
+}
+
+thread_local! {
+    // 仅在 UI 线程访问，记录已挂载拖拽收尾钩子的窗口及其原窗口过程。
+    static DRAG_HOOKS: RefCell<std::collections::HashMap<isize, DragHook>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+fn pack_point(pt: POINT) -> LPARAM {
+    // 按有符号 16 位二补码打包，兼容多屏负坐标。
+    ((pt.y as i16 as u16 as usize) << 16 | (pt.x as i16 as u16 as usize)) as LPARAM
+}
+
+unsafe fn primary_button_down() -> bool {
+    let vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+        VK_RBUTTON
+    } else {
+        VK_LBUTTON
+    };
+    GetAsyncKeyState(vk as i32) < 0
+}
+
+unsafe fn post_left_up(h: HWND) {
+    let mut pt = std::mem::zeroed::<POINT>();
+    if GetCursorPos(&mut pt) != 0 {
+        windows_sys::Win32::Graphics::Gdi::ScreenToClient(h, &mut pt);
+    }
+    PostMessageW(h, WM_LBUTTONUP, 0, pack_point(pt));
+}
+
+unsafe fn call_prev(prev: isize, h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if prev != 0 {
+        let proc: WNDPROC = std::mem::transmute(prev);
+        CallWindowProcW(proc, h, msg, w, l)
+    } else {
+        DefWindowProcW(h, msg, w, l)
+    }
+}
+
+// 绕过 winit::drag_window 直接投递 WM_NCLBUTTONDOWN 会导致 Windows 吞掉 WM_LBUTTONUP，
+// 必须在模态拖动循环返回后补发左键抬起，避免 Slint 的鼠标抓捕永久卡在标题栏。
+unsafe extern "system" fn drag_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let key = h as isize;
+    let (prev, was_pending) = DRAG_HOOKS.with(|hooks| {
+        let mut map = hooks.borrow_mut();
+        if msg == WM_NCDESTROY {
+            let prev = map.remove(&key).map(|e| e.prev).unwrap_or(0);
+            return (prev, false);
+        }
+        if msg == WM_NCLBUTTONDOWN && w == HTCAPTION as WPARAM {
+            if let Some(entry) = map.get_mut(&key) {
+                let pending = entry.pending;
+                entry.pending = false;
+                return (entry.prev, pending);
+            }
+        }
+        let prev = map.get(&key).map(|e| e.prev).unwrap_or(0);
+        (prev, false)
+    });
+    // 已释放 DRAG_HOOKS 借用，防止模态移动循环期间重入触发 borrow_mut panic。
+    if was_pending {
+        let res = if primary_button_down() {
+            call_prev(prev, h, msg, w, l)
+        } else {
+            0
+        };
+        post_left_up(h);
+        return res;
+    }
+    call_prev(prev, h, msg, w, l)
+}
+
 pub fn drag(w: &slint::Window) {
+    let h = hwnd(w);
+    if h.is_null() {
+        return;
+    }
     unsafe {
+        let key = h as isize;
+        let proc_addr = drag_proc as *const () as isize;
+        DRAG_HOOKS.with(|hooks| {
+            let mut map = hooks.borrow_mut();
+            let entry = map.entry(key).or_insert_with(|| {
+                let prev = SetWindowLongPtrW(h, GWLP_WNDPROC, proc_addr);
+                DragHook {
+                    prev: if prev == proc_addr { 0 } else { prev },
+                    pending: false,
+                }
+            });
+            entry.pending = true;
+        });
         ReleaseCapture();
-        PostMessageW(hwnd(w), WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
+        if primary_button_down() {
+            let mut pt = std::mem::zeroed::<POINT>();
+            GetCursorPos(&mut pt);
+            PostMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, pack_point(pt));
+        } else {
+            // 调用 drag 时左键已松开，直接补发抬起以解除 Slint 鼠标抓捕。
+            DRAG_HOOKS.with(|hooks| {
+                if let Some(entry) = hooks.borrow_mut().get_mut(&key) {
+                    entry.pending = false;
+                }
+            });
+            post_left_up(h);
+        }
     }
 }
 fn area() -> RECT {
@@ -352,4 +457,60 @@ fn terminal_windows_do_not_receive_copy_shortcuts() {
     assert!(terminal("", "CASCADIA_HOSTING_WINDOW_CLASS"));
     assert!(terminal("pwsh.exe", ""));
     assert!(!terminal("msedge.exe", "Chrome_WidgetWin_1"));
+}
+
+#[test]
+fn pack_point_round_trips_signed_coordinates() {
+    for (x, y) in [(0, 0), (1234, 567), (-120, 340), (-1920, -1080)] {
+        let packed = pack_point(POINT { x, y });
+        let out_x = (packed as usize & 0xffff) as u16 as i16 as i32;
+        let out_y = ((packed as usize >> 16) & 0xffff) as u16 as i16 as i32;
+        assert_eq!((out_x, out_y), (x, y));
+    }
+}
+
+#[test]
+fn drag_hook_synthesizes_left_up_and_cleans_up_on_destroy() {
+    unsafe {
+        let h = CreateWindowExW(
+            0,
+            wide("STATIC").as_ptr(),
+            null_mut(),
+            WS_POPUP,
+            0,
+            0,
+            100,
+            100,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        );
+        assert!(!h.is_null());
+        let key = h as isize;
+        let proc_addr = drag_proc as *const () as isize;
+        let prev = SetWindowLongPtrW(h, GWLP_WNDPROC, proc_addr);
+        DRAG_HOOKS.with(|hooks| {
+            hooks.borrow_mut().insert(
+                key,
+                DragHook {
+                    prev: if prev == proc_addr { 0 } else { prev },
+                    pending: true,
+                },
+            );
+        });
+
+        SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, 0);
+
+        let still_pending = DRAG_HOOKS.with(|hooks| hooks.borrow().get(&key).map(|e| e.pending));
+        assert_eq!(still_pending, Some(false));
+
+        let mut msg = std::mem::zeroed::<MSG>();
+        let got_up = PeekMessageW(&mut msg, h, WM_LBUTTONUP, WM_LBUTTONUP, PM_REMOVE) != 0;
+        assert!(got_up, "expected synthetic WM_LBUTTONUP after drag");
+
+        DestroyWindow(h);
+        let still_hooked = DRAG_HOOKS.with(|hooks| hooks.borrow().contains_key(&key));
+        assert!(!still_hooked, "expected hook entry removed on WM_NCDESTROY");
+    }
 }
