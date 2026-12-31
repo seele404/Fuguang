@@ -184,7 +184,10 @@ export component Main inherits Window{
  in-out property<string> detail-body;
  in-out property<image> detail-pic;
  in-out property<string> detail-comment;
- in-out property<string> detail-tags;
+ in-out property<bool> detail-has-nearby;
+ private property<bool> detail-dirty;
+ in-out property<string> detail-save-state;
+ private property<bool> advanced-settings;
  in-out property<bool> maximized;
  in-out property<int> zone-left-pct: 10;
  in-out property<int> zone-right-pct: 10;
@@ -211,7 +214,7 @@ export component Main inherits Window{
  }
  changed zoom => { if (!zoom) { large = empty-row.pic; } }
  changed detail-open => { if (!detail-open) { detail-pic = empty-row.pic; detail-tip = ""; } }
- callback refresh();callback action(string,string,string,string);callback save-detail(string,string,string,string);callback list-undo();callback review-action(string,string);callback pack-action(string);callback mcp-action(string,string);callback system(string);
+ callback refresh();callback action(string,string,string,string);callback save-detail(string,string,string);callback list-undo();callback review-action(string,string);callback pack-action(string);callback mcp-action(string,string);callback system(string);
  callback persist();
  callback save-layout();
  pure function zone-label(act:string) -> string {
@@ -251,8 +254,26 @@ export component Main inherits Window{
  function end-review(){
     switching=true; review=false; page=0; feed-y=0px; keys.focus(); refresh();
  }
+ // 仅在详情弹层打开且有未保存改动时运行防抖自动保存，平时零开销。
+ auto-save-timer := Timer {
+    interval: 700ms;
+    running: root.detail-open && root.detail-dirty;
+    triggered => { root.flush-detail(); }
+ }
+ function flush-detail() {
+    if (detail-open && detail-dirty && detail-row.key != "") {
+       detail-dirty = false;
+       detail-save-state = "正在保存…";
+       root.save-detail(detail-row.key, detail-body, detail-comment);
+    }
+ }
+ function close-detail() {
+    root.flush-detail();
+    detail-open = false;
+ }
  function open-detail(r:Row) {
-    detail-row=r; detail-body=r.body; detail-pic=r.pic; detail-comment=r.comment; detail-tags=r.tags;
+    detail-row=r; detail-body=r.body; detail-pic=r.pic; detail-comment=r.comment;
+    detail-dirty=false; detail-has-nearby=false; detail-save-state="自动保存已就绪";
     detail-tip=""; detail-open=true; keys.focus();
     root.action("detail", r.key, "", "");
  }
@@ -270,7 +291,7 @@ export component Main inherits Window{
     if(root.zoom){root.zoom=false;}
     else if(root.pack-open){root.pack-open=false;}
     else if(root.nearby-open){root.nearby-open=false;}
-    else if(root.detail-open){root.detail-open=false;}
+    else if(root.detail-open){root.close-detail();}
     else if(root.review){root.end-review();}
     else {root.settings=false;}
     return accept;
@@ -314,8 +335,9 @@ export component Main inherits Window{
  for item in ["待复盘","全部","已归档"]:Btn{height:40px;label:item;active:root.filter==item&&!root.settings;hit=>{root.select-page(item)}}
  Txt{text:"    来 源";height:44px;color:Ink.dim;font-size:12px;}
  for item in ["桌面软件","手机拍照","手机截屏","手机图片","手机文字"]:Btn{height:34px;label:item;active:root.filter==item&&!root.settings;hit=>{root.select-page(item)}}
- Txt{text:"    标 签";height:40px;color:Ink.dim;font-size:12px;}
- ScrollView{VerticalLayout{for t in root.labels:Btn{height:34px;label:"#"+t;active:root.filter=="#"+t&&!root.settings;hit=>{root.select-page("#"+t)}}Rectangle{}}}
+ if root.labels.length > 0:Txt{text:"    标 签";height:40px;color:Ink.dim;font-size:12px;}
+ if root.labels.length > 0:ScrollView{VerticalLayout{for t in root.labels:Btn{height:34px;label:"#"+t;active:root.filter=="#"+t&&!root.settings;hit=>{root.select-page("#"+t)}}Rectangle{}}}
+ if root.labels.length == 0:Rectangle{}
  Btn{height:38px;active:root.settings;label:"设置   ·   "+root.state;hit=>{root.settings=true;}}
  }
  if root.settings:ScrollView{viewport-width:self.visible-width;VerticalLayout{padding:24px;spacing:14px;
@@ -334,6 +356,16 @@ export component Main inherits Window{
        {name:"纯净浅色",base:#f7f6f2,tint:#356345}
     ]:Swatch{name:item.name;base:item.base;tint:item.tint;choose(n)=>{root.choose-theme(n);}}
  }
+ Txt{text:"连接与备份";font-size:22px;height:38px;}
+ Txt{text:"服务器地址";height:24px;}Field{height:44px;value<=>root.url;hint:"http://127.0.0.1:8787";}
+ Txt{text:"Bearer Token";height:24px;}Field{height:44px;value<=>root.token;secret:true;}
+ Txt{text:"Markdown 自动备份目录";height:24px;}Field{height:44px;value<=>root.folder;hint:"本地或坚果云文件夹";}
+ Btn{height:42px;active:true;label:"保存并立即同步";hit=>{root.persist()}}
+ Txt{text:root.state;color:Ink.accent;height:24px;}
+ Btn{height:36px;active:root.advanced-settings;
+    label:root.advanced-settings?"▾ 收起高级设置":"▸ 展开高级设置（卡片区域规划 / 隐私 / 复盘 / MCP）";
+    hit=>{root.advanced-settings=!root.advanced-settings;}}
+ if root.advanced-settings:VerticalLayout{spacing:14px;
  HorizontalLayout{height:34px;spacing:10px;
     Txt{text:"卡片区域规划（拖动分割线调宽度/高度，点击区块切换动作）";font-size:16px;}
     Btn{width:108px;label:"恢复默认规划";hit=>{
@@ -441,17 +473,11 @@ export component Main inherits Window{
        ? ("左区 "+root.zone-left-pct+"%（"+root.zone-label(root.zone-left-action)+"） · 中区 "+(100 - root.zone-left-pct - root.zone-right-pct)+"%（"+root.zone-label(root.zone-mid-action)+"） · 右区 "+root.zone-right-pct+"%（"+root.zone-label(root.zone-right-action)+"） · 卡片高度 "+root.card-base-height+"px")
        : "提醒：当前没有区域绑定「打开详情」，建议至少保留一个区域用于打开卡片详情。";
  }
- Txt{text:"连接与备份";font-size:22px;height:38px;}
- Txt{text:"服务器地址";height:24px;}Field{height:44px;value<=>root.url;hint:"http://127.0.0.1:8787";}
- Txt{text:"Bearer Token";height:24px;}Field{height:44px;value<=>root.token;secret:true;}
- Txt{text:"Markdown 自动备份目录";height:24px;}Field{height:44px;value<=>root.folder;hint:"本地或坚果云文件夹";}
  Txt{text:"不记录窗口标题的应用（空格分隔，如 WeChat.exe Slack.exe）";height:24px;}Field{height:44px;value<=>root.hidden-apps;hint:"留空则记录全部应用标题";}
  HorizontalLayout{height:38px;spacing:10px;
     Btn{width:240px;active:root.include-old-review;label:root.include-old-review?"翻几条包含 14 天前旧项：开":"翻几条包含 14 天前旧项：关";hit=>{root.include-old-review=!root.include-old-review;root.persist();}}
     Rectangle{}
  }
- Btn{height:42px;active:true;label:"保存并立即同步";hit=>{root.persist()}}
- Txt{text:root.state;color:Ink.accent;height:24px;}
  Txt{text:"外部 AI · 只读 MCP 授权范围（默认不开放全库）";font-size:16px;height:32px;}
  if root.scopes.length==0:Txt{text:"暂无授权范围。多选卡片后点「带走这几条」→「创建 MCP 授权」。";color:Ink.dim;font-size:13px;height:26px;}
  for sc in root.scopes:Rectangle{height:46px;background:Ink.panel;border-radius:10px;border-width:1px;border-color:Ink.line;
@@ -459,6 +485,7 @@ export component Main inherits Window{
         Txt{text:sc.label+"   ·   "+sc.detail;font-size:13px;color:sc.active?Ink.fg:Ink.dim;}
         if sc.active:Btn{width:64px;label:"撤销";hit=>{root.mcp-action("revoke",sc.id);}}
     }
+ }
  }
  Rectangle{}
  }}
@@ -674,13 +701,13 @@ export component Main inherits Window{
  // 卡片详情弹层：正文可直接选中复制或编辑，微操精简并附悬停说明。
  if root.detail-open:Rectangle{
     background:#07090bb0;
-    TouchArea{clicked=>{root.detail-open=false;}}
+    TouchArea{clicked=>{root.close-detail();}}
     Rectangle{width:78%;height:84%;background:Ink.panel;border-radius:20px;border-width:1px;border-color:Ink.line;
         TouchArea{}
         VerticalLayout{padding:26px;spacing:12px;
             HorizontalLayout{height:34px;spacing:10px;
                 Txt{text:root.detail-row.meta;color:Ink.accent;font-size:13px;}
-                Btn{width:92px;label:"关闭  Esc";hit=>{root.detail-open=false;}}
+                Btn{width:92px;label:"关闭  Esc";hit=>{root.close-detail();}}
             }
             if root.detail-row.safe-url!="":HorizontalLayout{height:34px;spacing:10px;
                 Rectangle{background:Ink.bg;border-radius:9px;border-width:1px;border-color:Ink.line;
@@ -712,24 +739,21 @@ export component Main inherits Window{
                             selection-background-color:Ink.accent.transparentize(0.72);
                             selection-foreground-color:Ink.fg;
                             min-height:110px;
+                            edited=>{root.detail-dirty=true;root.detail-save-state="修改中…";}
                         }
                     }
                 }
             }
-            HorizontalLayout{height:38px;spacing:8px;
-                Field{value<=>root.detail-comment;hint:"添加批注（保存后将高亮显示在卡片上）";enter=>{root.save-detail(root.detail-row.key,root.detail-body,root.detail-comment,root.detail-tags);}}
-                Field{width:170px;value<=>root.detail-tags;hint:"#标签";enter=>{root.save-detail(root.detail-row.key,root.detail-body,root.detail-comment,root.detail-tags);}}
-                Btn{width:64px;active:true;label:"保存";
-                    hover-changed(h)=>{root.detail-tip = h ? "保存：同步保存修改后的 Markdown 正文、批注与 #标签" : "";}
-                    hit=>{root.save-detail(root.detail-row.key,root.detail-body,root.detail-comment,root.detail-tags);}}
-            }
+            Field{height:38px;value<=>root.detail-comment;hint:"随手写一句想法，或直接打 #标签（自动保存）";
+                edit(v)=>{root.detail-dirty=true;root.detail-save-state="修改中…";}
+                enter=>{root.flush-detail();}}
             HorizontalLayout{height:34px;spacing:6px;
                 Btn{width:86px;active:root.detail-row.selected;label:root.detail-row.selected?"已选入资料":"选入资料";
                     hover-changed(h)=>{root.detail-tip = h ? (root.detail-row.selected?"已选入资料：点击移出选择，也可在卡片左区点击切换":"选入资料：多选后点击顶部「带走这几条」可打包或创建只读 MCP 授权") : "";}
                     hit=>{root.action("select",root.detail-row.key,"","");}}
-                Btn{width:72px;label:"看看当时";
+                if root.detail-has-nearby:Btn{width:72px;label:"看看当时";
                     hover-changed(h)=>{root.detail-tip = h ? "看看当时：查看收录前后 20 分钟内同设备保存的其他记录" : "";}
-                    hit=>{root.action("nearby",root.detail-row.key,"","");}}
+                    hit=>{root.flush-detail();root.action("nearby",root.detail-row.key,"","");}}
                 Btn{width:82px;active:root.detail-row.local-only;label:root.detail-row.local-only?"断开同步":"支持同步";
                     hover-changed(h)=>{root.detail-tip = h ? (root.detail-row.local-only?"当前已断开同步：仅留在本机，不同步、不备份、不外发（点击恢复支持同步）":"当前支持同步：随设置同步备份（点击改为断开同步，仅留本机）") : "";}
                     hit=>{root.action("local_only",root.detail-row.key,"","");}}
@@ -742,7 +766,7 @@ export component Main inherits Window{
                     hit=>{root.action(root.detail-row.archived?"恢复":"归档",root.detail-row.key,"","");}}
             }
             Txt{height:20px;font-size:12px;color:root.detail-tip!=""?Ink.accent:Ink.dim;
-                text:root.detail-tip!=""?root.detail-tip:"正文以 Markdown 直接展示，随时可选中复制或编辑 · 悬停按钮查看说明";}
+                text:root.detail-tip!=""?root.detail-tip:root.detail-save-state+" · 正文以 Markdown 直接展示，随时可选中复制或编辑";}
         }
     }
  }

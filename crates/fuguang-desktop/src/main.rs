@@ -71,7 +71,6 @@ enum Job {
         key: String,
         body: String,
         comment: String,
-        tags: String,
     },
     ListUndo,
     Save(Note),
@@ -519,12 +518,7 @@ fn worker(
                     store(&db, n)?;
                     notify("已拾入浮光")
                 }
-                Job::SaveDetail {
-                    key,
-                    body,
-                    comment,
-                    tags,
-                } => {
+                Job::SaveDetail { key, body, comment } => {
                     let _guard = WRITE.lock().unwrap();
                     let mut n = db.get(&key)?;
                     if body.trim().is_empty() && n.image_path.is_none() {
@@ -533,10 +527,9 @@ fn worker(
                     }
                     n.content = body;
                     n.reflection = comment;
-                    n.tags = tags
-                        .split_whitespace()
-                        .map(|x| x.trim_start_matches('#').to_owned())
-                        .collect();
+                    // 自动从正文和批注识别 #标签，不再要求独立标签输入框。
+                    n.tags.clear();
+                    n.hashtags();
                     let updated = db.save(n, true, false)?;
                     REVIEW_VERSIONS
                         .lock()
@@ -546,13 +539,11 @@ fn worker(
                     on_main(move |u| {
                         if u.get_detail_open() && u.get_detail_row().key == key_cmp.as_str() {
                             let row = library::row_from_note(updated, None, String::new(), false);
-                            u.set_detail_body(row.body.clone());
-                            u.set_detail_comment(row.comment.clone());
-                            u.set_detail_tags(row.tags.clone());
+                            // 自动保存返回时不覆盖输入框文本，避免冲掉保存期间继续输入的内容。
                             u.set_detail_row(row);
+                            u.set_detail_save_state("已自动保存".into());
                         }
                     });
-                    notify("已保存");
                 }
                 Job::ListUndo => {
                     let Some((id, prev_status, prev_deleted_at)) = last_list_undo.take() else {
@@ -649,7 +640,6 @@ fn worker(
                                     );
                                     if sync_fields {
                                         u.set_detail_comment(row.comment.clone());
-                                        u.set_detail_tags(row.tags.clone());
                                     }
                                     u.set_detail_row(row);
                                 }
@@ -762,12 +752,11 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
         }
     });
     let s = tx.clone();
-    main.on_save_detail(move |key, body, comment, tags| {
+    main.on_save_detail(move |key, body, comment| {
         let _ = s.send(Job::SaveDetail {
             key: key.into(),
             body: body.into(),
             comment: comment.into(),
-            tags: tags.into(),
         });
     });
     let s = tx.clone();

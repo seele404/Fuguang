@@ -287,6 +287,10 @@ pub fn worker(root: PathBuf, rx: mpsc::Receiver<Read>) -> Result<()> {
                 Read::List(q) => q.update(&db, &dir)?,
                 Read::Detail(key) => {
                     let n = db.get(&key)?;
+                    let has_nearby = !db
+                        .nearby(&key, 20 * 60 * 1000, 1, None)
+                        .unwrap_or_default()
+                        .is_empty();
                     let p = pixels(&dir, n.image_path.as_ref().or(n.thumb_path.as_ref()));
                     on_main(move |u| {
                         if !u.window().is_visible() {
@@ -295,7 +299,8 @@ pub fn worker(root: PathBuf, rx: mpsc::Receiver<Read>) -> Result<()> {
                         let row = row_from_note(n, None, String::new(), false);
                         u.set_detail_body(row.body.clone());
                         u.set_detail_comment(row.comment.clone());
-                        u.set_detail_tags(row.tags.clone());
+                        u.set_detail_has_nearby(has_nearby);
+                        u.set_detail_save_state("自动保存已就绪".into());
                         u.set_detail_row(row);
                         u.set_detail_pic(picture(p));
                         u.set_detail_open(true);
