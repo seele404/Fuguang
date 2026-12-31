@@ -227,6 +227,7 @@ pub enum Read {
     Full(String),
     Nearby(String),
     PrivacyRules,
+    Scopes,
 }
 pub fn worker(root: PathBuf, rx: mpsc::Receiver<Read>) -> Result<()> {
     let dir = root.join("assets");
@@ -317,6 +318,48 @@ pub fn worker(root: PathBuf, rx: mpsc::Receiver<Read>) -> Result<()> {
                 Read::PrivacyRules => {
                     let apps = db.hidden_title_apps()?.join(" ");
                     on_main(move |u| u.set_hidden_apps(apps.into()));
+                }
+                Read::Scopes => {
+                    let list = db.list_mcp_scopes()?;
+                    let now_ms = now();
+                    on_main(move |u| {
+                        let rows = list
+                            .into_iter()
+                            .map(|s| {
+                                let active = s.revoked_at.is_none()
+                                    && s.expires_at.is_none_or(|e| e > now_ms);
+                                let status = if s.revoked_at.is_some() {
+                                    "已撤销"
+                                } else if s.expires_at.is_some_and(|e| e <= now_ms) {
+                                    "已过期"
+                                } else {
+                                    "有效"
+                                };
+                                let mut perms = vec!["正文"];
+                                if s.allow_reflection {
+                                    perms.push("批注");
+                                }
+                                if s.allow_source {
+                                    perms.push("来源");
+                                }
+                                if s.allow_images {
+                                    perms.push("OCR");
+                                }
+                                ScopeRow {
+                                    id: s.scope_id.into(),
+                                    label: s.label.into(),
+                                    detail: format!(
+                                        "{status} · {} 项 · 允许: {}",
+                                        s.note_count,
+                                        perms.join("/")
+                                    )
+                                    .into(),
+                                    active,
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        u.set_scopes(ModelRc::new(VecModel::from(rows)));
+                    });
                 }
             }
             Ok(())

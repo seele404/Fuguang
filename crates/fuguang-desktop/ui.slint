@@ -34,6 +34,7 @@ component Field inherits Rectangle{
 }
 export struct Row { key:string, body:string, meta:string, tags:string, comment:string, pic:image, has:bool, archived:bool, has-title:bool, local-only:bool, reason:string, no-ocr-hint:bool, selected:bool }
 export struct NearRow { key:string, body:string, meta:string, delta:string }
+export struct ScopeRow { id:string, label:string, detail:string, active:bool }
 export component Quick inherits Window {
  no-frame:true;always-on-top:true;width:590px;height:212px;background:Ink.panel;default-font-family:"Microsoft YaHei UI";
  in-out property<string> body;in-out property<string> comment;in property<string> source;in property<image> pic;
@@ -81,6 +82,7 @@ export component Main inherits Window{
  in-out property<bool> pack-images;
  in-out property<string> pack-preview;
  in-out property<string> pack-stats;
+ in-out property<[ScopeRow]> scopes;
  in-out property<image> large;in-out property<bool> zoom;
  private property<bool> settings;
  in-out property<int> pos;
@@ -107,7 +109,7 @@ export component Main inherits Window{
     if (review && !switching && pos >= 0 && pos < rows.length) { preview(pos); }
  }
  changed zoom => { if (!zoom) { large = empty-row.pic; } }
- callback refresh();callback action(string,string,string,string);callback review-action(string,string);callback pack-action(string);callback system(string);
+ callback refresh();callback action(string,string,string,string);callback review-action(string,string);callback pack-action(string);callback mcp-action(string,string);callback system(string);
  callback persist();
  public function select-page(p:string){
     settings=false; review=false; filter=p; pos=0; page=0; feed-y=0px; refresh();
@@ -171,8 +173,8 @@ export component Main inherits Window{
  ScrollView{VerticalLayout{for t in root.labels:Btn{height:34px;label:"#"+t;active:root.filter=="#"+t&&!root.settings;hit=>{root.select-page("#"+t)}}Rectangle{}}}
  Btn{height:38px;active:root.settings;label:"设置   ·   "+root.state;hit=>{root.settings=true;}}
  }
- if root.settings:VerticalLayout{padding:32px;spacing:14px;
- Txt{text:"连接与备份";font-size:24px;height:48px;}
+ if root.settings:ScrollView{viewport-width:self.visible-width;VerticalLayout{padding:24px;spacing:14px;
+ Txt{text:"连接与备份";font-size:24px;height:44px;}
  Txt{text:"服务器地址";height:24px;}Field{height:44px;value<=>root.url;hint:"http://127.0.0.1:8787";}
  Txt{text:"Bearer Token";height:24px;}Field{height:44px;value<=>root.token;secret:true;}
  Txt{text:"Markdown 自动备份目录";height:24px;}Field{height:44px;value<=>root.folder;hint:"本地或坚果云文件夹";}
@@ -182,8 +184,17 @@ export component Main inherits Window{
     Rectangle{}
  }
  Btn{height:42px;active:true;label:"保存并立即同步";hit=>{root.persist()}}
- Txt{text:root.state;color:Ink.accent;}Rectangle{}
+ Txt{text:root.state;color:Ink.accent;height:24px;}
+ Txt{text:"外部 AI · 只读 MCP 授权范围（默认不开放全库）";font-size:16px;height:32px;}
+ if root.scopes.length==0:Txt{text:"暂无授权范围。多选卡片后点「带走这几条」→「创建 MCP 授权」。";color:Ink.dim;font-size:13px;height:26px;}
+ for sc in root.scopes:Rectangle{height:46px;background:Ink.panel;border-radius:10px;border-width:1px;border-color:Ink.line;
+    HorizontalLayout{padding-left:14px;padding-right:10px;spacing:10px;
+        Txt{text:sc.label+"   ·   "+sc.detail;font-size:13px;color:sc.active?Ink.fg:Ink.dim;}
+        if sc.active:Btn{width:64px;label:"撤销";hit=>{root.mcp-action("revoke",sc.id);}}
+    }
  }
+ Rectangle{}
+ }}
  if !root.settings && !root.review:VerticalLayout{spacing:12px;
  HorizontalLayout{height:44px;spacing:12px;
  Field{value<=>root.query;hint:"试试：上周 手机拍的 报错码";edit(v)=>{root.ignore-time=false;root.ignore-device=false;root.ignore-image=false;root.page=0;root.feed-y=0px;root.refresh()}}
@@ -364,6 +375,7 @@ export component Main inherits Window{
                 Rectangle{}
                 Btn{width:120px;active:true;label:"复制资料包";hit=>{root.pack-action("copy");}}
                 Btn{width:120px;label:"导出资料包";hit=>{root.pack-action("export");}}
+                Btn{width:132px;label:"创建 MCP 授权";hit=>{root.pack-action("create_mcp");}}
                 Btn{width:92px;label:"刷新预览";hit=>{root.pack-action("preview");}}
             }
         }

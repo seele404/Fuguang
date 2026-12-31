@@ -18,6 +18,7 @@ use tray_icon::{
     TrayIconBuilder, TrayIconEvent,
 };
 slint::include_modules!();
+mod mcp;
 mod native;
 mod sync;
 static WRITE: Mutex<()> = Mutex::new(());
@@ -80,6 +81,11 @@ enum Job {
     PackPreview(fuguang_core::pack::PackOptions),
     PackCopy,
     PackExport,
+    McpCreate {
+        allow_reflection: bool,
+        allow_source: bool,
+    },
+    McpRevoke(String),
 }
 fn notify(s: &str) {
     let t = s.to_owned();
@@ -242,6 +248,44 @@ fn worker(
                             .and_then(|s| s.to_str())
                             .unwrap_or("packs")
                     ));
+                    return Ok(());
+                }
+                Job::McpCreate {
+                    allow_reflection,
+                    allow_source,
+                } => {
+                    let ids = SELECTED_IDS.lock().unwrap().clone();
+                    let _guard = WRITE.lock().unwrap();
+                    // 默认创建 24 小时有效的冻结范围，默认不开放图片/OCR。
+                    let scope = db.create_mcp_scope(
+                        "",
+                        "本地只读客户端",
+                        &ids,
+                        allow_reflection,
+                        allow_source,
+                        false,
+                        Some(24 * 3600 * 1000),
+                    )?;
+                    let cmd = format!(
+                        "\"{}\" --mcp --scope {}",
+                        std::env::current_exe()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|_| "fuguang-desktop.exe".into()),
+                        scope.scope_id
+                    );
+                    let _ = arboard::Clipboard::new().and_then(|mut c| c.set_text(cmd));
+                    notify(&format!(
+                        "已创建 {} 项授权（24h），命令已复制",
+                        scope.note_count
+                    ));
+                    on_main(|u| u.invoke_mcp_action("reload".into(), "".into()));
+                    return Ok(());
+                }
+                Job::McpRevoke(scope_id) => {
+                    let _guard = WRITE.lock().unwrap();
+                    db.revoke_mcp_scope(&scope_id)?;
+                    notify("已撤销该授权范围");
+                    on_main(|u| u.invoke_mcp_action("reload".into(), "".into()));
                     return Ok(());
                 }
                 Job::ReviewReset => {
@@ -638,6 +682,12 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
             "export" => {
                 let _ = s.send(Job::PackExport);
             }
+            "create_mcp" => {
+                let _ = s.send(Job::McpCreate {
+                    allow_reflection: u.get_pack_reflection(),
+                    allow_source: u.get_pack_source(),
+                });
+            }
             "clear" => {
                 SELECTED_IDS.lock().unwrap().clear();
                 u.set_selected_count(0);
@@ -654,6 +704,17 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
             }
             _ => {}
         }
+    });
+    let s = tx.clone();
+    let r = reads.clone();
+    main.on_mcp_action(move |kind, id| match kind.as_str() {
+        "reload" => {
+            let _ = r.send(Read::Scopes);
+        }
+        "revoke" => {
+            let _ = s.send(Job::McpRevoke(id.into()));
+        }
+        _ => {}
     });
     let w = main.as_weak();
     main.on_persist(move || {
@@ -696,6 +757,7 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
     main.show()?;
     main.set_selected_count(SELECTED_IDS.lock().unwrap().len() as i32);
     let _ = reads.send(Read::PrivacyRules);
+    let _ = reads.send(Read::Scopes);
     main.invoke_refresh();
     WINDOW.with(|cell| cell.replace(Some(main)));
     Ok(())
@@ -711,6 +773,10 @@ fn foreground(tx: Sender, r: mpsc::Sender<Read>) {
 }
 
 fn main() -> Result<()> {
+    // 本地只读 MCP stdio 模式：不创建 GPU 窗口、托盘或全局热键。
+    if std::env::args().any(|a| a == "--mcp") {
+        return mcp::run();
+    }
     std::env::set_var("SLINT_DESTROY_WINDOW_ON_HIDE", "1");
     slint::BackendSelector::new()
         .backend_name("winit".into())

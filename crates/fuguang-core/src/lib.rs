@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::Path, time::SystemTime};
 
 pub mod crypto;
+pub mod mcp;
 pub mod pack;
 pub mod review;
 pub mod search;
