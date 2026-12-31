@@ -6,6 +6,21 @@ use serde::{Deserialize, Serialize};
 fn default_true() -> bool {
     true
 }
+fn default_zone_pct() -> i32 {
+    10
+}
+fn default_left_action() -> String {
+    "select".into()
+}
+fn default_mid_action() -> String {
+    "detail".into()
+}
+fn default_right_action() -> String {
+    "archive".into()
+}
+fn default_card_height() -> i32 {
+    136
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
@@ -18,6 +33,40 @@ pub struct Config {
     pub theme: String,
     #[serde(default = "default_true")]
     pub include_old_review: bool,
+    #[serde(default = "default_zone_pct")]
+    pub zone_left_pct: i32,
+    #[serde(default = "default_zone_pct")]
+    pub zone_right_pct: i32,
+    #[serde(default = "default_left_action")]
+    pub zone_left_action: String,
+    #[serde(default = "default_mid_action")]
+    pub zone_mid_action: String,
+    #[serde(default = "default_right_action")]
+    pub zone_right_action: String,
+    #[serde(default = "default_card_height")]
+    pub card_base_height: i32,
+}
+
+impl Config {
+    /// 约束卡片分区比例、高度与动作名，防止旧配置或越界值破坏界面点击区。
+    pub fn sanitized_layout(&mut self) {
+        self.zone_left_pct = self.zone_left_pct.clamp(0, 40);
+        self.zone_right_pct = self.zone_right_pct.clamp(0, 40);
+        if self.zone_left_pct + self.zone_right_pct > 70 {
+            self.zone_right_pct = (70 - self.zone_left_pct).max(0);
+        }
+        self.card_base_height = self.card_base_height.clamp(104, 220);
+        let valid = |a: &str| matches!(a, "detail" | "select" | "archive" | "sync" | "none");
+        if !valid(&self.zone_left_action) {
+            self.zone_left_action = default_left_action();
+        }
+        if !valid(&self.zone_mid_action) {
+            self.zone_mid_action = default_mid_action();
+        }
+        if !valid(&self.zone_right_action) {
+            self.zone_right_action = default_right_action();
+        }
+    }
 }
 
 impl Default for Config {
@@ -29,14 +78,22 @@ impl Default for Config {
             light: true,
             theme: "晨纸海棠".into(),
             include_old_review: true,
+            zone_left_pct: default_zone_pct(),
+            zone_right_pct: default_zone_pct(),
+            zone_left_action: default_left_action(),
+            zone_mid_action: default_mid_action(),
+            zone_right_action: default_right_action(),
+            card_base_height: default_card_height(),
         }
     }
 }
 pub fn config(root: &Path) -> Config {
-    fs::read(root.join("settings.json"))
+    let mut cfg: Config = fs::read(root.join("settings.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    cfg.sanitized_layout();
+    cfg
 }
 
 pub fn sync(root: &Path, changed: &mut bool) -> Result<String> {
@@ -400,4 +457,33 @@ fn dirty_edits_survive_download_and_tombstones_need_no_image() -> Result<()> {
     assert!(!remote.receive(tombstone.clone())?);
     assert!(db.get(&tombstone.id)?.deleted_at.is_some());
     Ok(())
+}
+
+#[test]
+fn layout_config_defaults_and_clamps() {
+    let mut legacy: Config = serde_json::from_str(r#"{"theme":"晨纸海棠"}"#).unwrap();
+    legacy.sanitized_layout();
+    assert_eq!(legacy.zone_left_pct, 10);
+    assert_eq!(legacy.zone_right_pct, 10);
+    assert_eq!(legacy.zone_left_action, "select");
+    assert_eq!(legacy.zone_mid_action, "detail");
+    assert_eq!(legacy.zone_right_action, "archive");
+    assert_eq!(legacy.card_base_height, 136);
+
+    let mut invalid = Config {
+        zone_left_pct: 45,
+        zone_right_pct: 45,
+        zone_left_action: "bogus".into(),
+        zone_mid_action: "bad".into(),
+        zone_right_action: "nope".into(),
+        card_base_height: 999,
+        ..Default::default()
+    };
+    invalid.sanitized_layout();
+    assert_eq!(invalid.zone_left_pct, 40);
+    assert_eq!(invalid.zone_right_pct, 30);
+    assert_eq!(invalid.card_base_height, 220);
+    assert_eq!(invalid.zone_left_action, "select");
+    assert_eq!(invalid.zone_mid_action, "detail");
+    assert_eq!(invalid.zone_right_action, "archive");
 }

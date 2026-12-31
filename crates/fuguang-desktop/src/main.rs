@@ -682,6 +682,12 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
         let c = cfg.borrow();
         theme::apply(&main, theme::name(&c));
         main.set_include_old_review(c.include_old_review);
+        main.set_zone_left_pct(c.zone_left_pct);
+        main.set_zone_right_pct(c.zone_right_pct);
+        main.set_zone_left_action(c.zone_left_action.as_str().into());
+        main.set_zone_mid_action(c.zone_mid_action.as_str().into());
+        main.set_zone_right_action(c.zone_right_action.as_str().into());
+        main.set_card_base_height(c.card_base_height);
         main.set_url(c.url.as_str().into());
         main.set_token(c.token.as_str().into());
         main.set_folder(c.path.as_str().into());
@@ -899,16 +905,42 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
         });
         let _ = theme_tx.send(Job::Appearance(snapshot));
     });
+    let layout_window = main.as_weak();
+    let layout_tx = tx.clone();
+    main.on_save_layout(move || {
+        let Some(ui) = layout_window.upgrade() else {
+            return;
+        };
+        let snapshot = CONFIG.with(|c| {
+            let mut cfg = c.borrow_mut();
+            cfg.zone_left_pct = ui.get_zone_left_pct();
+            cfg.zone_right_pct = ui.get_zone_right_pct();
+            cfg.zone_left_action = ui.get_zone_left_action().into();
+            cfg.zone_mid_action = ui.get_zone_mid_action().into();
+            cfg.zone_right_action = ui.get_zone_right_action().into();
+            cfg.card_base_height = ui.get_card_base_height();
+            cfg.sanitized_layout();
+            cfg.clone()
+        });
+        let _ = layout_tx.send(Job::Appearance(snapshot));
+    });
     main.on_persist(move || {
         if let Some(u) = w.upgrade() {
-            let cfg = sync::Config {
+            let mut cfg = sync::Config {
                 url: u.get_url().trim().into(),
                 token: u.get_token().trim().into(),
                 path: u.get_folder().trim().into(),
                 light: u.global::<Ink>().get_light(),
                 theme: u.get_theme().into(),
                 include_old_review: u.get_include_old_review(),
+                zone_left_pct: u.get_zone_left_pct(),
+                zone_right_pct: u.get_zone_right_pct(),
+                zone_left_action: u.get_zone_left_action().into(),
+                zone_mid_action: u.get_zone_mid_action().into(),
+                zone_right_action: u.get_zone_right_action().into(),
+                card_base_height: u.get_card_base_height(),
             };
+            cfg.sanitized_layout();
             let hidden_apps: String = u.get_hidden_apps().into();
             CONFIG.with(|c| c.replace(cfg.clone()));
             u.set_state("正在保存".into());
