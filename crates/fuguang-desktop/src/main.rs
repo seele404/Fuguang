@@ -74,6 +74,7 @@ enum Job {
     },
     ListUndo,
     Save(Note),
+    QuickPaste,
     Discard(Note),
     Appearance(sync::Config),
     Settings(sync::Config, String),
@@ -518,6 +519,17 @@ fn worker(
                     store(&db, n)?;
                     notify("已拾入浮光")
                 }
+                Job::QuickPaste => {
+                    let mut n = native::paste_into_note(&dir)?;
+                    let msg = if n.image_path.is_some() {
+                        "已贴入图片"
+                    } else {
+                        "已贴入剪贴板文字"
+                    };
+                    n.hashtags();
+                    store(&db, n)?;
+                    notify(msg);
+                }
                 Job::SaveDetail { key, body, comment } => {
                     let _guard = WRITE.lock().unwrap();
                     let mut n = db.get(&key)?;
@@ -750,6 +762,34 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
                 let _ = r.send(Read::Preview(i, row.key.into()));
             }
         }
+    });
+    let s = tx.clone();
+    main.on_quick_action(move |kind| match kind.as_str() {
+        "new" => {
+            if EDITING.swap(true, Ordering::AcqRel) {
+                DRAFT.with(|c| {
+                    if let Some(u) = c.borrow().as_ref() {
+                        native::show(u.window(), true)
+                    }
+                });
+                return;
+            }
+            if let Err(e) = quick(
+                Note {
+                    capture_method: "quick_input".into(),
+                    ..Default::default()
+                },
+                None,
+                s.clone(),
+            ) {
+                EDITING.store(false, Ordering::Release);
+                notify(&e.to_string());
+            }
+        }
+        "paste" => {
+            let _ = s.send(Job::QuickPaste);
+        }
+        _ => {}
     });
     let s = tx.clone();
     main.on_save_detail(move |key, body, comment| {

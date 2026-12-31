@@ -981,6 +981,26 @@ pub fn capture(target: usize, mut n: Note, dir: &Path, fast: bool) -> Result<Not
     n.capture_method = "quick_input".into();
     Ok(n)
 }
+/// 仅在用户于主窗口显式点击「贴入剪贴板」或按 Ctrl+V 时读取剪贴板图片或文字。
+pub fn paste_into_note(dir: &Path) -> Result<Note> {
+    let mut clip = arboard::Clipboard::new()?;
+    let mut n = Note::default();
+    if let Some((img, hash, url)) = unsafe { read_fresh_clipboard_image(&mut clip) } {
+        let (p, t) = save_captured_image(img, dir)?;
+        *LAST_CAPTURED_CLIP_IMAGE.lock().unwrap() = Some(hash);
+        n.capture_method = "clipboard_image".into();
+        n.image_path = Some(p);
+        n.thumb_path = Some(t);
+        n.source_url = url;
+        return Ok(n);
+    }
+    let text = clip.get_text().unwrap_or_default();
+    anyhow::ensure!(!text.trim().is_empty(), "剪贴板里没有文字或图片");
+    n.capture_method = "clipboard_text".into();
+    n.content = text;
+    Ok(n)
+}
+
 pub fn copy(n: &Note, dir: &Path) -> Result<()> {
     let mut c = arboard::Clipboard::new()?;
     if let Some(p) = &n.image_path {

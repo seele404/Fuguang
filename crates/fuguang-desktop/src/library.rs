@@ -211,6 +211,59 @@ pub fn row_from_note(n: Note, p: Option<Pixels>, reason: String, no_ocr_hint: bo
     }
 }
 
+/// 整数历法换算（Howard Hinnant 算法），避免引入额外时间库依赖。
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
+/// 生成用户一眼能认出的本地时间线索。
+pub fn format_time(created_at_ms: i64, now_ms: i64, tz_offset_ms: i64) -> String {
+    if created_at_ms <= 0 {
+        return String::new();
+    }
+    let diff_ms = now_ms - created_at_ms;
+    if (0..60_000).contains(&diff_ms) {
+        return "刚刚".into();
+    }
+    if (60_000..3_600_000).contains(&diff_ms) {
+        return format!("{} 分钟前", diff_ms / 60_000);
+    }
+    let day_ms = 86_400_000i64;
+    let local_created = created_at_ms + tz_offset_ms;
+    let local_now = now_ms + tz_offset_ms;
+    let c_day = local_created.div_euclid(day_ms);
+    let n_day = local_now.div_euclid(day_ms);
+    let tod_sec = local_created.rem_euclid(day_ms) / 1000;
+    let hh = tod_sec / 3600;
+    let mm = (tod_sec % 3600) / 60;
+    let day_diff = n_day - c_day;
+    if day_diff == 0 {
+        return format!("今天 {hh:02}:{mm:02}");
+    }
+    if day_diff == 1 {
+        return format!("昨天 {hh:02}:{mm:02}");
+    }
+    if (2..=6).contains(&day_diff) {
+        return format!("{day_diff} 天前");
+    }
+    let (cy, cm, cd) = civil_from_days(c_day);
+    let (ny, _, _) = civil_from_days(n_day);
+    if cy == ny {
+        format!("{cm:02}-{cd:02} {hh:02}:{mm:02}")
+    } else {
+        format!("{cy}-{cm:02}-{cd:02}")
+    }
+}
+
 /// 诚实展示来源：剪贴板回退不把前台应用伪装为内容作者，网页卡片不重复展示标题。
 pub fn format_meta(n: &Note) -> String {
     let base_device = match n.source_device.as_str() {
@@ -252,7 +305,12 @@ pub fn format_meta(n: &Note) -> String {
         _ if !n.source_app.is_empty() => n.source_app.clone(),
         _ => base_device.into(),
     };
-    let mut parts = vec![source];
+    let mut parts = Vec::new();
+    let when = format_time(n.created_at, now(), DEFAULT_TZ_OFFSET_MS);
+    if !when.is_empty() {
+        parts.push(when);
+    }
+    parts.push(source);
     let duplicate_web_title =
         n.capture_method == "web_page" && n.source_title.trim() == n.content.trim();
     if !n.source_title.is_empty() && !duplicate_web_title {
@@ -469,4 +527,22 @@ fn filter_then_page() -> Result<()> {
     let (sp, ..) = q.params(now());
     assert_eq!(db.search(&sp)?.0.len(), 16);
     Ok(())
+}
+
+#[test]
+fn format_time_covers_recent_today_yesterday_and_dates() {
+    // 2026-12-31 13:30:00 UTC+8
+    let now_ms = 1_798_695_000_000i64;
+    assert_eq!(format_time(now_ms - 10_000, now_ms, DEFAULT_TZ_OFFSET_MS), "刚刚");
+    assert_eq!(
+        format_time(now_ms - 5 * 60_000, now_ms, DEFAULT_TZ_OFFSET_MS),
+        "5 分钟前"
+    );
+    assert!(format_time(now_ms - 2 * 3_600_000, now_ms, DEFAULT_TZ_OFFSET_MS).starts_with("今天 "));
+    assert!(format_time(now_ms - 24 * 3_600_000, now_ms, DEFAULT_TZ_OFFSET_MS).starts_with("昨天 "));
+    assert_eq!(
+        format_time(now_ms - 3 * 86_400_000, now_ms, DEFAULT_TZ_OFFSET_MS),
+        "3 天前"
+    );
+    assert!(format_time(now_ms - 400 * 86_400_000, now_ms, DEFAULT_TZ_OFFSET_MS).starts_with("2025-"));
 }

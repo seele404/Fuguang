@@ -148,7 +148,7 @@ export component Main inherits Window{
  in property<image> art;
  callback choose-theme(string);
  private property<bool> illustrated: Ink.nature && !review && !settings && query=="";
- in-out property<string> query;in-out property<string> filter:"待复盘";in-out property<bool> review;
+ in-out property<string> query;in-out property<string> filter:"全部";in-out property<bool> review;
  in-out property<bool> ignore-time;
  in-out property<bool> ignore-device;
  in-out property<bool> ignore-image;
@@ -214,7 +214,7 @@ export component Main inherits Window{
  }
  changed zoom => { if (!zoom) { large = empty-row.pic; } }
  changed detail-open => { if (!detail-open) { detail-pic = empty-row.pic; detail-tip = ""; } }
- callback refresh();callback action(string,string,string,string);callback save-detail(string,string,string);callback list-undo();callback review-action(string,string);callback pack-action(string);callback mcp-action(string,string);callback system(string);
+ callback refresh();callback action(string,string,string,string);callback save-detail(string,string,string);callback quick-action(string);callback list-undo();callback review-action(string,string);callback pack-action(string);callback mcp-action(string,string);callback system(string);
  callback persist();
  callback save-layout();
  pure function zone-label(act:string) -> string {
@@ -298,8 +298,12 @@ export component Main inherits Window{
  }
  // 模态预览、文字输入与按住不放均不得误触删除或归档。
  if(root.zoom || root.pack-open || root.nearby-open || root.detail-open){return accept;}
- if(!root.review && !root.settings && !root.search-editing && root.list-undo-msg!=""){
-    if(e.modifiers.control && (e.text=="z" || e.text=="Z") && !e.repeat){
+ if(!root.review && !root.settings && !root.search-editing){
+    if(e.modifiers.control && (e.text=="v" || e.text=="V") && !e.repeat){
+       root.quick-action("paste");
+       return accept;
+    }
+    if(root.list-undo-msg!="" && e.modifiers.control && (e.text=="z" || e.text=="Z") && !e.repeat){
        root.list-undo();
        return accept;
     }
@@ -332,7 +336,7 @@ export component Main inherits Window{
  }
  HorizontalLayout{padding:18px;spacing:22px;
  if !root.review:VerticalLayout{width:164px;spacing:6px;
- for item in ["待复盘","全部","已归档"]:Btn{height:40px;label:item;active:root.filter==item&&!root.settings;hit=>{root.select-page(item)}}
+ for item in ["全部","待复盘","已归档"]:Btn{height:40px;label:item=="全部"?"最近收录":item;active:root.filter==item&&!root.settings;hit=>{root.select-page(item)}}
  Txt{text:"    来 源";height:44px;color:Ink.dim;font-size:12px;}
  for item in ["桌面软件","手机拍照","手机截屏","手机图片","手机文字"]:Btn{height:34px;label:item;active:root.filter==item&&!root.settings;hit=>{root.select-page(item)}}
  if root.labels.length > 0:Txt{text:"    标 签";height:40px;color:Ink.dim;font-size:12px;}
@@ -495,6 +499,7 @@ export component Main inherits Window{
  search-field:=Field{value<=>root.query;hint:"试试：上周 手机拍的 报错码";
     changed editing => { root.search-editing = self.editing; }
     edit(v)=>{root.ignore-time=false;root.ignore-device=false;root.ignore-image=false;root.page=0;root.feed-y=0px;root.refresh()}}
+ Btn{width:82px;label:"+ 记一句";hit=>{root.quick-action("new");}}
  Rectangle{width:112px;border-radius:10px;background:Ink.accent;
    Txt{text:"翻几条   →";horizontal-alignment:center;color:Ink.light?#ffffff:Ink.bg;font-weight:600;}
    TouchArea{mouse-cursor:pointer;clicked=>{root.begin-review();}}
@@ -510,7 +515,13 @@ export component Main inherits Window{
  if !root.switching && root.rows.length==0:VerticalLayout{
     Rectangle{}
     Txt{text:root.query==""?"此刻清空，静待下一束光。":"没有匹配的记录";font-size:18px;horizontal-alignment:center;height:42px;}
-    Txt{text:"Alt + Q    静默收录          Alt + W    速记";color:Ink.dim;horizontal-alignment:center;height:30px;}
+    if root.query=="":HorizontalLayout{height:38px;spacing:10px;
+        Rectangle{}
+        Btn{width:118px;active:true;label:"+ 随手记一句";hit=>{root.quick-action("new");}}
+        Btn{width:112px;label:"贴入剪贴板";hit=>{root.quick-action("paste");}}
+        Rectangle{}
+    }
+    Txt{text:"Alt + Q    静默收录          Alt + W    速记          Ctrl + V    贴入";color:Ink.dim;horizontal-alignment:center;height:30px;}
     if root.time-chip!="" || root.device-chip!="" || root.image-chip || root.query!="" || root.filter!="全部":HorizontalLayout{height:36px;spacing:10px;
         Rectangle{}
         if root.time-chip!="":Btn{label:"去掉时间限制";hit=>{root.ignore-time=true;root.page=0;root.refresh();}}
