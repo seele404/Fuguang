@@ -110,7 +110,19 @@ fn quick(n: Note, p: Option<Pixels>, s: Sender) -> Result<()> {
             .set_theme(theme::name(&cfg.borrow()).into())
     });
     u.set_body(n.content.clone().into());
-    u.set_source(format!("{}    {}", n.source_app, n.source_title).into());
+    let header_detail = if !n.source_title.is_empty() {
+        n.source_title.clone()
+    } else {
+        n.safe_display_url().unwrap_or_default()
+    };
+    let header = if header_detail.is_empty() {
+        n.source_app.clone()
+    } else if n.source_app.is_empty() {
+        header_detail
+    } else {
+        format!("{}    {}", n.source_app, header_detail)
+    };
+    u.set_source(header.into());
     u.set_pic(picture(p));
     let focus_body = n.content.trim().is_empty() && n.image_path.is_none();
     let weak = u.as_weak();
@@ -485,8 +497,10 @@ fn worker(
                     }
                     let msg = match n.capture_method.as_str() {
                         "selection" => "已收录选区",
+                        "selection_image" => "已收录图片",
                         "clipboard_image" => "已收录剪贴板图片",
-                        _ => "未检测到选区，已收录剪贴板",
+                        "web_page" => "已收录当前网页",
+                        _ => "已拾入浮光",
                     };
                     n.hashtags();
                     store(&db, n)?;

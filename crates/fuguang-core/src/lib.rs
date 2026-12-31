@@ -306,18 +306,20 @@ CREATE TABLE IF NOT EXISTS mcp_scope_notes(
         }
         tx.execute("DELETE FROM search WHERE id=?", [&n.id])?;
         if n.deleted_at.is_none() {
+            let safe_url = n.safe_display_url().unwrap_or_default();
             tx.execute(
                 "INSERT INTO search VALUES(?,?)",
                 params![
                     n.id,
                     format!(
-                        "{} {} {} {} {} {}",
+                        "{} {} {} {} {} {} {}",
                         n.content,
                         n.reflection,
                         n.tags.join(" "),
                         n.source_app,
                         n.source_title,
-                        n.ocr_text
+                        n.ocr_text,
+                        safe_url
                     )
                 ],
             )?;
@@ -677,6 +679,8 @@ fn privacy_rules_ops_and_safe_display_url() -> Result<()> {
         n.safe_display_url().as_deref(),
         Some("https://example.com/a/b")
     );
+    assert_eq!(db.list(None, "example.com", "", false)?.len(), 1);
+    assert!(db.list(None, "secret", "", false)?.is_empty());
     db.record_op("op-123", &n.id)?;
     assert_eq!(db.lookup_op("op-123")?.unwrap().id, n.id);
     assert!(db.lookup_op("missing")?.is_none());

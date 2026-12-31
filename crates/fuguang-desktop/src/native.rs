@@ -18,6 +18,12 @@ extern "system" {
 
 #[link(name = "shell32")]
 extern "system" {
+    fn DragQueryFileW(
+        hdrop: *mut core::ffi::c_void,
+        i_file: u32,
+        lpsz_file: *mut u16,
+        cch: u32,
+    ) -> u32;
     fn ShellExecuteW(
         hwnd: HWND,
         lp_operation: *const u16,
@@ -27,6 +33,12 @@ extern "system" {
         n_show_cmd: i32,
     ) -> isize;
 }
+
+// 记录最近一次收录或由浮光复制出的剪贴板图片 SHA-256，防止同一张旧图被反复抓取；
+// 使用内容哈希而非剪贴板序号，因为 ClipboardGuard::restore 本身会递增序号。
+static LAST_CAPTURED_CLIP_IMAGE: Mutex<Option<String>> = Mutex::new(None);
+const MAX_IMAGE_FILE_BYTES: u64 = 20 * 1024 * 1024;
+const CF_HDROP: u32 = 15;
 
 /// 严格校验 http/https 后交给系统默认浏览器打开，拒绝控制字符与空白。
 pub fn open_url(url: &str) -> Result<()> {
@@ -436,17 +448,423 @@ unsafe fn dup_hglobal(src: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
     dst
 }
 
-unsafe fn selection(target: usize, clip: &mut arboard::Clipboard) -> Option<String> {
-    // 等待热键触发键 Q/W 松开，避免与模拟的 Ctrl+C 冲突。
+unsafe fn release_alt_keys() {
+    if GetAsyncKeyState(VK_LMENU as i32) < 0 {
+        send_key(VK_LMENU, true);
+    }
+    if GetAsyncKeyState(VK_RMENU as i32) < 0 {
+        send_key(VK_RMENU, true);
+    }
+    if GetAsyncKeyState(VK_MENU as i32) < 0 {
+        send_key(VK_MENU, true);
+    }
+}
+
+/// 校验网页地址：仅接受不含空白与控制字符的 http/https 链接。
+fn sanitize_web_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or_else(|| rest.split(['/', '?', '#']).next().unwrap_or(""));
+    if host.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// 从 Windows CF_HTML 头部解析浏览器附带的 SourceURL。
+fn parse_html_source_url(raw: &[u8]) -> Option<String> {
+    let head_len = raw.len().min(2048);
+    let head = String::from_utf8_lossy(&raw[..head_len]);
+    for line in head.lines() {
+        let trimmed = line.trim();
+        if trimmed
+            .get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SourceURL:"))
+        {
+            return sanitize_web_url(&trimmed[10..]);
+        }
+        if trimmed.starts_with('<') {
+            break;
+        }
+    }
+    None
+}
+
+unsafe fn read_clipboard_html_url(owner: HWND) -> Option<String> {
+    let fmt = RegisterClipboardFormatW(wide("HTML Format").as_ptr());
+    if fmt == 0 || IsClipboardFormatAvailable(fmt) == 0 || !open(owner) {
+        return None;
+    }
+    let mut url = None;
+    let h = GetClipboardData(fmt);
+    if !h.is_null() {
+        let size = GlobalSize(h);
+        if size > 0 {
+            let ptr = GlobalLock(h);
+            if !ptr.is_null() {
+                let slice = std::slice::from_raw_parts(ptr as *const u8, size.min(2048));
+                url = parse_html_source_url(slice);
+                GlobalUnlock(h);
+            }
+        }
+    }
+    CloseClipboard();
+    url
+}
+
+unsafe fn read_clipboard_hdrop_image(owner: HWND) -> Option<(image::DynamicImage, String)> {
+    if IsClipboardFormatAvailable(CF_HDROP) == 0 || !open(owner) {
+        return None;
+    }
+    let mut path_str = None;
+    let hdrop = GetClipboardData(CF_HDROP);
+    if !hdrop.is_null() {
+        let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, null_mut(), 0);
+        if count == 1 {
+            let len = DragQueryFileW(hdrop, 0, null_mut(), 0);
+            if len > 0 && len < 4096 {
+                let mut buf = vec![0u16; len as usize + 1];
+                let copied = DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), buf.len() as u32);
+                if copied > 0 {
+                    path_str = Some(String::from_utf16_lossy(&buf[..copied as usize]));
+                }
+            }
+        }
+    }
+    CloseClipboard();
+    let path = PathBuf::from(path_str?);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())?;
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+        return None;
+    }
+    let meta = fs::metadata(&path).ok()?;
+    if meta.len() == 0 || meta.len() > MAX_IMAGE_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    let hash = fuguang_core::sha256_hex(&bytes);
+    let img = image::load_from_memory(&bytes).ok()?;
+    Some((img, hash))
+}
+
+fn is_browser(app: &str) -> bool {
+    matches!(
+        app.to_ascii_lowercase().as_str(),
+        "msedge.exe"
+            | "chrome.exe"
+            | "brave.exe"
+            | "vivaldi.exe"
+            | "opera.exe"
+            | "arc.exe"
+            | "chromium.exe"
+            | "360chrome.exe"
+            | "360chromex.exe"
+            | "qqbrowser.exe"
+            | "sogouexplorer.exe"
+            | "centbrowser.exe"
+            | "yandex.exe"
+            | "thorium.exe"
+            | "firefox.exe"
+            | "floorp.exe"
+            | "waterfox.exe"
+            | "librewolf.exe"
+            | "zen.exe"
+    )
+}
+
+/// 清理浏览器窗口标题末尾的配置文件名、额外标签页提示与浏览器品牌后缀。
+fn clean_browser_title(title: &str) -> String {
+    let mut s = title.replace('\u{200b}', "").trim().to_owned();
+    let suffixes = [
+        " - Microsoft Edge",
+        " - Google Chrome",
+        " — Mozilla Firefox",
+        " - Mozilla Firefox",
+        " - Brave",
+        " - Vivaldi",
+        " - Opera",
+        " - Arc",
+        " - Chromium",
+        " - 360安全浏览器",
+        " - 360极速浏览器",
+        " - QQ浏览器",
+        " - 搜狗高速浏览器",
+        " - Floorp",
+        " - Waterfox",
+        " - LibreWolf",
+        " - Zen Browser",
+        " - Thorium",
+        " - Personal",
+        " - 个人",
+        " - Work",
+        " - 工作",
+    ];
+    loop {
+        let mut changed = false;
+        for suf in suffixes {
+            if let Some(rest) = s.strip_suffix(suf) {
+                s = rest.trim_end().to_owned();
+                changed = true;
+            }
+        }
+        // 处理 Edge 标题中的“和另外 N 个页面” / “and N more pages”
+        if let Some(idx) = s.rfind(" 和另外 ") {
+            if s[idx..].ends_with(" 个页面") {
+                let mid = s[idx + " 和另外 ".len()..s.len() - " 个页面".len()].trim();
+                if !mid.is_empty() && mid.chars().all(|c| c.is_ascii_digit()) {
+                    s = s[..idx].trim_end().to_owned();
+                    changed = true;
+                }
+            }
+        }
+        if let Some(idx) = s.rfind(" and ") {
+            if let Some(rest) = s[idx + 5..].strip_suffix(" more pages") {
+                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                    s = s[..idx].trim_end().to_owned();
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    s
+}
+
+/// 剪贴板快照守护：仅备份标准 HGLOBAL 格式，并在离开作用域时释放未移交的内存句柄与隐藏窗口。
+struct ClipboardGuard {
+    owner: HWND,
+    saved: Vec<(u32, *mut core::ffi::c_void)>,
+    before: u32,
+}
+
+impl ClipboardGuard {
+    unsafe fn acquire() -> Option<Self> {
+        let owner = CreateWindowExW(
+            0,
+            wide("STATIC").as_ptr(),
+            null_mut(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        );
+        if owner.is_null() {
+            return None;
+        }
+        if !open(owner) {
+            DestroyWindow(owner);
+            return None;
+        }
+        let mut saved = vec![];
+        for f in [1u32, 7, 8, 13, 15, 17] {
+            if IsClipboardFormatAvailable(f) != 0 {
+                let src = GetClipboardData(f);
+                if !src.is_null() {
+                    let ptr = dup_hglobal(src);
+                    if !ptr.is_null() {
+                        saved.push((f, ptr));
+                    }
+                }
+            }
+        }
+        let before = GetClipboardSequenceNumber();
+        CloseClipboard();
+        Some(Self {
+            owner,
+            saved,
+            before,
+        })
+    }
+
+    unsafe fn restore(&mut self, expected_seq: u32) {
+        if open(self.owner) {
+            // 用户在等待期间再次复制时保留新剪贴板。
+            if expected_seq == GetClipboardSequenceNumber() && EmptyClipboard() != 0 {
+                for (fmt, p) in &mut self.saved {
+                    if !SetClipboardData(*fmt, *p).is_null() {
+                        *p = null_mut();
+                    }
+                }
+            }
+            CloseClipboard();
+        }
+    }
+}
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        unsafe {
+            for (_, p) in self.saved.drain(..) {
+                if !p.is_null() {
+                    GlobalFree(p);
+                }
+            }
+            if !self.owner.is_null() {
+                DestroyWindow(self.owner);
+            }
+        }
+    }
+}
+
+enum Selected {
+    Text {
+        text: String,
+        url: Option<String>,
+    },
+    Image {
+        img: image::DynamicImage,
+        url: Option<String>,
+    },
+}
+
+unsafe fn wait_hotkey_release() {
+    // 等待热键触发键 Q/W 松开，避免与模拟的 Ctrl+C / Ctrl+L 冲突。
     for _ in 0..20 {
         if GetAsyncKeyState(VK_Q as i32) >= 0 && GetAsyncKeyState(VK_W as i32) >= 0 {
             break;
         }
         pause(6);
     }
+}
+
+unsafe fn selection(target: usize, clip: &mut arboard::Clipboard) -> Option<Selected> {
+    wait_hotkey_release();
     if GetForegroundWindow() as usize != target {
         return None;
     }
+    let mut guard = ClipboardGuard::acquire()?;
+    let mut selected = None;
+    // 备份期间如果剪贴板或前台已经变化，就不再发出组合键。
+    if GetForegroundWindow() as usize == target && GetClipboardSequenceNumber() == guard.before {
+        // 先按下 Ctrl 再抬起残余 Alt，防止浏览器把 Alt 识别为打开菜单栏。
+        send_key(VK_CONTROL, false);
+        release_alt_keys();
+        pause(15);
+        send_key(VK_C, false);
+        pause(15);
+        send_key(VK_C, true);
+        send_key(VK_CONTROL, true);
+        // 放宽等待至 450ms，一旦剪贴板序号变化立即读取并退出。
+        for _ in 0..90 {
+            pause(5);
+            if GetClipboardSequenceNumber() != guard.before {
+                let current = GetClipboardSequenceNumber();
+                let url = read_clipboard_html_url(guard.owner);
+                for _ in 0..3 {
+                    if let Ok(im) = clip.get_image() {
+                        if let Some(rgba) = image::RgbaImage::from_raw(
+                            im.width as u32,
+                            im.height as u32,
+                            im.bytes.into_owned(),
+                        ) {
+                            selected = Some(Selected::Image {
+                                img: image::DynamicImage::ImageRgba8(rgba),
+                                url,
+                            });
+                            break;
+                        }
+                    }
+                    if let Some((img, _)) = read_clipboard_hdrop_image(guard.owner) {
+                        selected = Some(Selected::Image { img, url });
+                        break;
+                    }
+                    if let Ok(v) = clip.get_text() {
+                        if !v.trim().is_empty() {
+                            selected = Some(Selected::Text { text: v, url });
+                        }
+                        break;
+                    }
+                    pause(10);
+                }
+                guard.restore(current);
+                break;
+            }
+        }
+    }
+    selected
+}
+
+/// 当浏览器内未选中任何文本/图片时，单次读取地址栏获取当前网页真实 URL 并恢复剪贴板与焦点。
+unsafe fn browser_url(target: usize, clip: &mut arboard::Clipboard) -> Option<String> {
+    wait_hotkey_release();
+    if GetForegroundWindow() as usize != target {
+        return None;
+    }
+    let mut guard = ClipboardGuard::acquire()?;
+    let mut url = None;
+    if GetForegroundWindow() as usize == target && GetClipboardSequenceNumber() == guard.before {
+        send_key(VK_CONTROL, false);
+        release_alt_keys();
+        pause(12);
+        send_key(VK_L, false);
+        pause(12);
+        send_key(VK_L, true);
+        send_key(VK_CONTROL, true);
+        pause(50);
+        if GetForegroundWindow() as usize == target {
+            send_key(VK_CONTROL, false);
+            pause(12);
+            send_key(VK_C, false);
+            pause(12);
+            send_key(VK_C, true);
+            send_key(VK_CONTROL, true);
+            for _ in 0..70 {
+                pause(5);
+                if GetClipboardSequenceNumber() != guard.before {
+                    let current = GetClipboardSequenceNumber();
+                    for _ in 0..3 {
+                        if let Ok(v) = clip.get_text() {
+                            url = sanitize_web_url(&v);
+                            break;
+                        }
+                        pause(10);
+                    }
+                    guard.restore(current);
+                    break;
+                }
+            }
+            // 收起地址栏下拉，避免停留在编辑态。
+            send_key(VK_ESCAPE, false);
+            pause(10);
+            send_key(VK_ESCAPE, true);
+        }
+    }
+    url
+}
+
+fn save_captured_image(img: image::DynamicImage, dir: &Path) -> Result<(String, String)> {
+    let a = id();
+    let p = format!("{a}.webp");
+    let t = format!("{a}-sm.webp");
+    img.thumbnail(360, 360).save(dir.join(&t))?;
+    img.save(dir.join(&p))?;
+    Ok((p, t))
+}
+
+unsafe fn read_fresh_clipboard_image(
+    clip: &mut arboard::Clipboard,
+) -> Option<(image::DynamicImage, String, Option<String>)> {
     let owner = CreateWindowExW(
         0,
         wide("STATIC").as_ptr(),
@@ -461,84 +879,27 @@ unsafe fn selection(target: usize, clip: &mut arboard::Clipboard) -> Option<Stri
         null_mut(),
         null_mut(),
     );
-    if owner.is_null() {
-        return None;
-    }
-    if !open(owner) {
+    let url = if !owner.is_null() {
+        read_clipboard_html_url(owner)
+    } else {
+        None
+    };
+    let res = if let Ok(im) = clip.get_image() {
+        let bytes = im.bytes.into_owned();
+        let hash = fuguang_core::sha256_hex(&bytes);
+        image::RgbaImage::from_raw(im.width as u32, im.height as u32, bytes)
+            .map(|rgba| (image::DynamicImage::ImageRgba8(rgba), hash, url))
+    } else if !owner.is_null() {
+        read_clipboard_hdrop_image(owner).map(|(img, hash)| (img, hash, url))
+    } else {
+        None
+    };
+    if !owner.is_null() {
         DestroyWindow(owner);
-        return None;
     }
-    // 仅备份标准 HGLOBAL 格式，跳过应用私有与延迟渲染格式以免阻塞或失败。
-    let mut saved = vec![];
-    for f in [1u32, 7, 8, 13, 15, 17] {
-        if IsClipboardFormatAvailable(f) != 0 {
-            let src = GetClipboardData(f);
-            if !src.is_null() {
-                let ptr = dup_hglobal(src);
-                if !ptr.is_null() {
-                    saved.push((f, ptr));
-                }
-            }
-        }
-    }
-    let before = GetClipboardSequenceNumber();
-    CloseClipboard();
-    let mut text = None;
-    // 备份期间如果剪贴板或前台已经变化，就不再发出组合键。
-    if GetForegroundWindow() as usize == target && GetClipboardSequenceNumber() == before {
-        // 先按下 Ctrl 再抬起残余 Alt 并发送掩码键，防止浏览器把 Alt 识别为打开菜单栏。
-        send_key(VK_CONTROL, false);
-        if GetAsyncKeyState(VK_LMENU as i32) < 0 {
-            send_key(VK_LMENU, true);
-        }
-        if GetAsyncKeyState(VK_RMENU as i32) < 0 {
-            send_key(VK_RMENU, true);
-        }
-        if GetAsyncKeyState(VK_MENU as i32) < 0 {
-            send_key(VK_MENU, true);
-        }
-        pause(15);
-        send_key(VK_C, false);
-        pause(15);
-        send_key(VK_C, true);
-        send_key(VK_CONTROL, true);
-        // 放宽等待至 450ms，一旦剪贴板序号变化立即读取并退出。
-        for _ in 0..90 {
-            pause(5);
-            if GetClipboardSequenceNumber() != before {
-                let current = GetClipboardSequenceNumber();
-                for _ in 0..3 {
-                    if let Ok(v) = clip.get_text() {
-                        if !v.trim().is_empty() {
-                            text = Some(v);
-                        }
-                        break;
-                    }
-                    pause(10);
-                }
-                if open(owner) {
-                    // 用户在等待期间再次复制时保留新剪贴板。
-                    if current == GetClipboardSequenceNumber() && EmptyClipboard() != 0 {
-                        for (fmt, p) in &mut saved {
-                            if !SetClipboardData(*fmt, *p).is_null() {
-                                *p = null_mut()
-                            }
-                        }
-                    }
-                    CloseClipboard();
-                }
-                break;
-            }
-        }
-    }
-    for (_, p) in saved {
-        if !p.is_null() {
-            GlobalFree(p);
-        }
-    }
-    DestroyWindow(owner);
-    text
+    res
 }
+
 pub fn capture(target: usize, mut n: Note, dir: &Path, fast: bool) -> Result<Note> {
     let mut clip = arboard::Clipboard::new()?;
     // 排队时切换窗口不能将新窗口的内容错误归入原来的来源。
@@ -546,7 +907,9 @@ pub fn capture(target: usize, mut n: Note, dir: &Path, fast: bool) -> Result<Not
         target != 0 && unsafe { GetForegroundWindow() as usize } == target,
         "前台窗口已切换，请重新收录"
     );
-    let selected = if terminal(&n.source_app, &window_class(target)) {
+    let skip_copy = terminal(&n.source_app, &window_class(target))
+        || n.source_app.eq_ignore_ascii_case("fuguang-desktop.exe");
+    let selected = if skip_copy {
         None
     } else {
         unsafe { selection(target, &mut clip) }
@@ -554,42 +917,74 @@ pub fn capture(target: usize, mut n: Note, dir: &Path, fast: bool) -> Result<Not
     if selected.is_none() && unsafe { GetForegroundWindow() as usize } != target {
         anyhow::bail!("前台窗口已切换，请重新收录");
     }
-    if let Some(t) = selected {
-        n.capture_method = "selection".into();
-        n.content = t
-    } else if let Ok(im) = clip.get_image() {
-        let img =
-            image::RgbaImage::from_raw(im.width as u32, im.height as u32, im.bytes.into_owned())
-                .ok_or_else(|| anyhow::anyhow!("图片错误"))?;
-        let a = id();
-        let p = format!("{a}.webp");
-        let t = format!("{a}-sm.webp");
-        let img = image::DynamicImage::ImageRgba8(img);
-        img.thumbnail(360, 360).save(dir.join(&t))?;
-        img.save(dir.join(&p))?;
-        n.capture_method = "clipboard_image".into();
-        n.image_path = Some(p);
-        n.thumb_path = Some(t);
-    } else if fast {
-        let text = clip.get_text().unwrap_or_default();
-        anyhow::ensure!(!text.trim().is_empty(), "未检测到选区或剪贴板内容");
-        n.capture_method = "clipboard_text".into();
-        n.content = text;
-    } else {
-        // Alt+W 未抓到选区时不把旧剪贴板灌入正文框，保持空框供用户直接输入。
-        n.capture_method = "quick_input".into();
+    // 1. 优先收录当前明确选中的文字或图片（若来自浏览器则自动附带 SourceURL）。
+    if let Some(sel) = selected {
+        match sel {
+            Selected::Text { text, url } => {
+                n.capture_method = "selection".into();
+                n.content = text;
+                n.source_url = url;
+            }
+            Selected::Image { img, url } => {
+                let (p, t) = save_captured_image(img, dir)?;
+                n.capture_method = "selection_image".into();
+                n.image_path = Some(p);
+                n.thumb_path = Some(t);
+                n.source_url = url;
+            }
+        }
+        return Ok(n);
     }
+    // 2. 其次检查剪贴板中是否有尚未收录过的新图片（截图、网页复制图像或单张图片文件）。
+    if let Some((img, hash, url)) = unsafe { read_fresh_clipboard_image(&mut clip) } {
+        let mut last = LAST_CAPTURED_CLIP_IMAGE.lock().unwrap();
+        if last.as_deref() != Some(hash.as_str()) {
+            let (p, t) = save_captured_image(img, dir)?;
+            *last = Some(hash);
+            n.capture_method = "clipboard_image".into();
+            n.image_path = Some(p);
+            n.thumb_path = Some(t);
+            n.source_url = url;
+            return Ok(n);
+        }
+    } else {
+        *LAST_CAPTURED_CLIP_IMAGE.lock().unwrap() = None;
+    }
+    // 3. 若前台是浏览器且无选区/新图片，则收录当前网页本身（真实链接 + 清理后标题）。
+    if is_browser(&n.source_app) {
+        if let Some(url) = unsafe { browser_url(target, &mut clip) } {
+            let clean = clean_browser_title(&n.source_title);
+            n.source_url = Some(url.clone());
+            n.content = if !clean.is_empty() {
+                clean.clone()
+            } else {
+                url
+            };
+            n.source_title = clean;
+            n.capture_method = "web_page".into();
+            return Ok(n);
+        }
+    }
+    // 4. 严禁把旧剪贴板文字误收进卡片：Alt+Q 直接提示未检测到对象，Alt+W 留空供直接输入。
+    if fast {
+        anyhow::bail!("未检测到选区、图片或网页");
+    }
+    n.capture_method = "quick_input".into();
     Ok(n)
 }
 pub fn copy(n: &Note, dir: &Path) -> Result<()> {
     let mut c = arboard::Clipboard::new()?;
     if let Some(p) = &n.image_path {
         let img = image::open(dir.join(p))?.into_rgba8();
+        let (width, height) = (img.width() as usize, img.height() as usize);
+        let raw = img.into_raw();
+        let hash = fuguang_core::sha256_hex(&raw);
         c.set_image(arboard::ImageData {
-            width: img.width() as usize,
-            height: img.height() as usize,
-            bytes: img.into_raw().into(),
-        })?
+            width,
+            height,
+            bytes: raw.into(),
+        })?;
+        *LAST_CAPTURED_CLIP_IMAGE.lock().unwrap() = Some(hash);
     } else {
         c.set_text(&n.content)?
     }
@@ -669,4 +1064,53 @@ fn drag_hook_synthesizes_left_up_and_cleans_up_on_destroy() {
         let still_hooked = DRAG_HOOKS.with(|hooks| hooks.borrow().contains_key(&key));
         assert!(!still_hooked, "expected hook entry removed on WM_NCDESTROY");
     }
+}
+
+#[test]
+fn sanitize_and_parse_html_source_url() {
+    assert_eq!(
+        sanitize_web_url(" https://example.com/post/42?a=1 ").as_deref(),
+        Some("https://example.com/post/42?a=1")
+    );
+    assert_eq!(sanitize_web_url("http://localhost:8080/x").as_deref(), Some("http://localhost:8080/x"));
+    assert!(sanitize_web_url("edge://newtab").is_none());
+    assert!(sanitize_web_url("chrome://settings").is_none());
+    assert!(sanitize_web_url("about:blank").is_none());
+    assert!(sanitize_web_url("https://example.com/a\nb").is_none());
+    assert!(sanitize_web_url("https://").is_none());
+
+    let cf_html = b"Version:0.9\r\nStartHTML:0000000120\r\nSourceURL:https://forum.example.org/t/123\r\n<html><body>hi</body></html>";
+    assert_eq!(
+        parse_html_source_url(cf_html).as_deref(),
+        Some("https://forum.example.org/t/123")
+    );
+    let bad_html = b"Version:0.9\r\nSourceURL:file:///C:/secret.html\r\n<html></html>";
+    assert!(parse_html_source_url(bad_html).is_none());
+}
+
+#[test]
+fn browser_detection_and_title_cleanup() {
+    assert!(is_browser("msedge.exe"));
+    assert!(is_browser("Chrome.EXE"));
+    assert!(is_browser("firefox.exe"));
+    assert!(is_browser("Brave.exe"));
+    assert!(!is_browser("notepad.exe"));
+    assert!(!is_browser("WindowsTerminal.exe"));
+
+    assert_eq!(
+        clean_browser_title("Rust 设计讨论 和另外 3 个页面 - Personal - Microsoft\u{200b} Edge"),
+        "Rust 设计讨论"
+    );
+    assert_eq!(
+        clean_browser_title("API Docs - Google Chrome"),
+        "API Docs"
+    );
+    assert_eq!(
+        clean_browser_title("Notes — Mozilla Firefox"),
+        "Notes"
+    );
+    assert_eq!(
+        clean_browser_title("Forum Post and 2 more pages - Work - Microsoft Edge"),
+        "Forum Post"
+    );
 }
