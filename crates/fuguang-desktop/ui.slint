@@ -84,33 +84,45 @@ component WinBtn inherits Rectangle {
  }
  touch:=TouchArea{mouse-cursor:pointer;clicked=>{root.hit()}}
 }
+// 通用轻量按钮：支持真正禁用态（阻止交互、恢复默认指针并抑制悬停反馈），危险操作仅在悬停时克制警示。
 component Btn inherits Rectangle {
  in property<string> label;
  in property<bool> active;
  in property<bool> outlined;
  in property<bool> danger;
+ in property<bool> enabled: true;
  in property<int> font-px: 13;
- out property<bool> hovered: touch.has-hover;
+ private property<color> danger-fg: Ink.light ? #b84242 : #e06b6b;
+ private property<color> danger-bg: Ink.light ? #b8424214 : #e06b6b1e;
+ out property<bool> hovered: root.enabled && touch.has-hover;
  callback hit();
  callback hover-changed(bool);
  changed hovered => { root.hover-changed(self.hovered); }
  min-height: 30px; min-width: 30px;
  border-radius: 8px;
  border-width: outlined && !active ? 1px : 0px;
- border-color: touch.has-hover ? Ink.accent.transparentize(0.45) : Ink.line;
- background: active ? Ink.accent.transparentize(0.88)
-           : touch.has-hover ? (danger ? #c94a4a1c : Ink.line)
+ border-color: !root.enabled ? Ink.line.transparentize(0.45)
+             : root.hovered ? (root.danger ? root.danger-fg.transparentize(0.55) : Ink.accent.transparentize(0.45))
+             : Ink.line;
+ background: !root.enabled ? transparent
+           : active ? Ink.accent.transparentize(0.88)
+           : root.hovered ? (danger ? root.danger-bg : Ink.line)
            : transparent;
  animate background { duration: 135ms; }
  Txt {
     text: root.label;
     font-size: root.font-px * 1px;
     horizontal-alignment: center;
-    color: root.active ? Ink.accent
-         : touch.has-hover ? (root.danger ? #c94a4a : Ink.accent)
+    color: !root.enabled ? Ink.dim.transparentize(0.62)
+         : root.active ? Ink.accent
+         : root.hovered ? (root.danger ? root.danger-fg : Ink.accent)
          : Ink.dim;
  }
- touch:=TouchArea{mouse-cursor:pointer;clicked=>{root.hit()}}
+ touch:=TouchArea{
+    enabled: root.enabled;
+    mouse-cursor: root.enabled ? pointer : default;
+    clicked=>{ if (root.enabled) { root.hit(); } }
+ }
 }
 component Field inherits Rectangle{
  in-out property<string> value;
@@ -329,6 +341,19 @@ export component Main inherits Window{
     running: root.detail-open && root.detail-dirty;
     triggered => { root.flush-detail(); }
  }
+ public function flush-editors() {
+    root.flush-stage();
+    root.flush-detail();
+ }
+ // 保存回执可能晚于翻页或下一次输入，只确认仍在显示的同一份草稿。
+ public function saved-draft(id: string, body: string, comment: string, message: string) {
+    if (stage-key == id && !stage-dirty && stage-body == body && stage-comment == comment) {
+       stage-save-state = message;
+    }
+    if (detail-open && detail-row.key == id && !detail-dirty && detail-body == body && detail-comment == comment) {
+       detail-save-state = message;
+    }
+ }
  function flush-stage() {
     if (stage-dirty && stage-key != "") {
        stage-dirty = false;
@@ -420,7 +445,7 @@ export component Main inherits Window{
     TouchArea{horizontal-stretch:1;pointer-event(e)=>{if(e.kind==PointerEventKind.down && e.button==PointerEventButton.left){root.system("drag");}}}
     search-field:=Field{width:236px;y:(parent.height - 32px)/2;height:32px;radius:16px;font-px:13;value<=>root.query;hint:"搜词、上周、手机拍的…";
        changed editing => { root.search-editing = self.editing; }
-       edit(v)=>{root.ignore-time=false;root.ignore-device=false;root.ignore-image=false;root.page=0;root.feed-y=0px;root.refresh()}}
+       edit(v)=>{root.flush-editors();root.ignore-time=false;root.ignore-device=false;root.ignore-image=false;root.page=0;root.feed-y=0px;root.refresh()}}
     TouchArea{horizontal-stretch:1;pointer-event(e)=>{if(e.kind==PointerEventKind.down && e.button==PointerEventButton.left){root.system("drag");}}}
     Btn{width:78px;y:(parent.height - 30px)/2;height:30px;outlined:true;label:"+ 记一句";hit=>{root.quick-action("new");}}
     Btn{width:48px;y:(parent.height - 30px)/2;height:30px;active:root.settings;label:"设置";hit=>{root.flush-stage();root.settings=!root.settings;}}
@@ -680,40 +705,53 @@ export component Main inherits Window{
                 edit(v)=>{root.stage-dirty=true;root.stage-save-state="修改中…";}
                 enter=>{root.flush-stage();keys.focus();}
              }
-             if !root.switching && root.current-id!="":HorizontalLayout{height:34px;spacing:6px;
-                Btn{width:76px;label:"← 上一条";
-                   hover-changed(h)=>{root.stage-tip = h ? "切换到上一条（键盘 ←）" : "";}
-                   hit=>{root.flush-stage();root.pos=max(0,root.pos - 1);keys.focus();}}
-                Btn{width:76px;label:"下一条 →";
-                   hover-changed(h)=>{root.stage-tip = h ? "切换到下一条（键盘 →）" : "";}
-                   hit=>{root.flush-stage();root.pos=min(root.rows.length - 1,root.pos+1);keys.focus();}}
-                Rectangle{}
-                if root.mode=="stage" && root.stage-has-nearby:Btn{width:70px;label:"看看当时";
-                   hover-changed(h)=>{root.stage-tip = h ? "查看前后 20 分钟内同设备收录" : "";}
-                   hit=>{root.flush-stage();root.action("nearby",root.current-id,"","");}}
-                if root.mode=="stage":Btn{width:78px;active:root.current.local-only;label:root.current.local-only?"断开同步":"支持同步";
-                   hover-changed(h)=>{root.stage-tip = h ? (root.current.local-only?"已断开同步：仅留本机（点击恢复支持同步）":"支持同步：随设置同步备份（点击断开同步）") : "";}
-                   hit=>{root.flush-stage();root.action("local_only",root.current-id,"","");}}
-                if root.mode=="stage" && root.current.has:Btn{width:72px;label:"复制图片";
-                   hover-changed(h)=>{root.stage-tip = h ? "将原图重新复制到剪贴板" : "";}
-                   hit=>{root.action("复制",root.current-id,"","");}}
-                if root.mode=="stage":Btn{width:78px;label:root.current.archived?"恢复待复盘":"归档留存";
-                   hover-changed(h)=>{root.stage-tip = h ? (root.current.archived?"放回「待复盘」":"移出「待复盘」留存") : "";}
-                   hit=>{root.flush-stage();root.action(root.current.archived?"恢复":"归档",root.current-id,"","");}}
-                if root.mode=="stage":Btn{width:52px;danger:true;label:"移除";
-                   hover-changed(h)=>{root.stage-tip = h ? "移除此卡片（可点顶部撤销或 Ctrl+Z）" : "";}
-                   hit=>{root.flush-stage();root.action("删除",root.current-id,"","");}}
-                if root.mode=="review":Btn{width:102px;label:"Space  再见";
-                   hover-changed(h)=>{root.stage-tip = h ? "7 天后再回来见它" : "";}
-                   hit=>{root.flush-stage();root.review-action("snooze",root.current-id);keys.focus();}}
-                if root.mode=="review":Btn{width:76px;label:"E  留存";
-                   hover-changed(h)=>{root.stage-tip = h ? "归档留存，随时可搜回" : "";}
-                   hit=>{root.flush-stage();root.review-action("archive",root.current-id);keys.focus();}}
-                if root.mode=="review":Btn{width:76px;danger:true;label:"D  移除";
-                   hover-changed(h)=>{root.stage-tip = h ? "软删除（可按 Ctrl+Z 撤销）" : "";}
-                   hit=>{root.flush-stage();root.review-action("delete",root.current-id);keys.focus();}}
-                if root.mode=="review" && root.can-undo:Btn{width:96px;label:"Ctrl+Z 撤销";
-                   hit=>{root.review-action("undo","");keys.focus();}}
+             // 底部操作条：左侧翻页导航组与右侧操作组以弹性留白分隔，不增高且在最小窗口宽度下不裁切。
+             if !root.switching && root.current-id!="":HorizontalLayout{height:34px;spacing:0px;
+                // 导航组：首条真正禁用「上一条」，末条真正禁用「下一条」。
+                HorizontalLayout{spacing:4px;horizontal-stretch:0;
+                   Btn{width:76px;enabled:root.pos > 0;label:"← 上一条";
+                      hover-changed(h)=>{root.stage-tip = h ? "切换到上一条（键盘 ←）" : "";}
+                      hit=>{root.flush-stage();root.pos=max(0,root.pos - 1);keys.focus();}}
+                   Btn{width:76px;enabled:root.pos < root.rows.length - 1;label:"下一条 →";
+                      hover-changed(h)=>{root.stage-tip = h ? "切换到下一条（键盘 →）" : "";}
+                      hit=>{root.flush-stage();root.pos=min(root.rows.length - 1,root.pos+1);keys.focus();}}
+                }
+                Rectangle{horizontal-stretch:1;min-width:16px;}
+                // 画册操作组：常规动作与「移除」之间用轻留白缓冲，删除常态静默、仅悬停警示。
+                if root.mode=="stage":HorizontalLayout{spacing:6px;horizontal-stretch:0;
+                   if root.stage-has-nearby:Btn{width:70px;label:"看看当时";
+                      hover-changed(h)=>{root.stage-tip = h ? "查看前后 20 分钟内同设备收录" : "";}
+                      hit=>{root.flush-stage();root.action("nearby",root.current-id,"","");}}
+                   Btn{width:78px;active:root.current.local-only;label:root.current.local-only?"断开同步":"支持同步";
+                      hover-changed(h)=>{root.stage-tip = h ? (root.current.local-only?"已断开同步：仅留本机（点击恢复支持同步）":"支持同步：随设置同步备份（点击断开同步）") : "";}
+                      hit=>{root.flush-stage();root.action("local_only",root.current-id,"","");}}
+                   if root.current.has:Btn{width:72px;label:"复制图片";
+                      hover-changed(h)=>{root.stage-tip = h ? "将原图重新复制到剪贴板" : "";}
+                      hit=>{root.action("复制",root.current-id,"","");}}
+                   Btn{width:80px;label:root.current.archived?"恢复待复盘":"归档留存";
+                      hover-changed(h)=>{root.stage-tip = h ? (root.current.archived?"放回「待复盘」":"移出「待复盘」留存") : "";}
+                      hit=>{root.flush-stage();root.action(root.current.archived?"恢复":"归档",root.current-id,"","");}}
+                   Rectangle{width:4px;horizontal-stretch:0;}
+                   Btn{width:52px;danger:true;label:"移除";
+                      hover-changed(h)=>{root.stage-tip = h ? "移除此卡片（可点顶部撤销或 Ctrl+Z）" : "";}
+                      hit=>{root.flush-stage();root.action("删除",root.current-id,"","");}}
+                }
+                // 旧光复盘操作组：常态决策、「移除」与「撤销」以留白分隔，不改键盘与动作逻辑。
+                if root.mode=="review":HorizontalLayout{spacing:6px;horizontal-stretch:0;
+                   Btn{width:102px;label:"Space  再见";
+                      hover-changed(h)=>{root.stage-tip = h ? "7 天后再回来见它" : "";}
+                      hit=>{root.flush-stage();root.review-action("snooze",root.current-id);keys.focus();}}
+                   Btn{width:76px;label:"E  留存";
+                      hover-changed(h)=>{root.stage-tip = h ? "归档留存，随时可搜回" : "";}
+                      hit=>{root.flush-stage();root.review-action("archive",root.current-id);keys.focus();}}
+                   Rectangle{width:4px;horizontal-stretch:0;}
+                   Btn{width:76px;danger:true;label:"D  移除";
+                      hover-changed(h)=>{root.stage-tip = h ? "软删除（可按 Ctrl+Z 撤销）" : "";}
+                      hit=>{root.flush-stage();root.review-action("delete",root.current-id);keys.focus();}}
+                   if root.can-undo:Rectangle{width:4px;horizontal-stretch:0;}
+                   if root.can-undo:Btn{width:96px;label:"Ctrl+Z 撤销";
+                      hit=>{root.review-action("undo","");keys.focus();}}
+                }
              }
              if !root.switching && root.current-id!="":Txt{
                 height:18px;font-size:12px;color:root.stage-tip!=""?Ink.accent:Ink.dim;
@@ -813,17 +851,26 @@ export component Main inherits Window{
                 animate border-color { duration: 140ms; }
                 private property<length> left-w: parent.width * root.zone-left-pct / 100;
                 private property<length> right-w: parent.width * root.zone-right-pct / 100;
+                // 中区置于底层：内容区中除缩略图外均落到中区动作，缩略图在非左右分区范围内可点击放大。
+                Rectangle{
+                   x:parent.left-w;y:0px;width:parent.width - parent.left-w - parent.right-w;height:parent.height;
+                   background:transparent;
+                   mid-touch:=TouchArea{mouse-cursor:root.zone-mid-action=="none"?default:pointer;clicked=>{root.run-zone-action(root.zone-mid-action, row);}}
+                }
                 VerticalLayout{
                    padding-top:16px;padding-bottom:14px;padding-left:20px;padding-right:20px;spacing:8px;
                    if row.has && row.body=="":HorizontalLayout{
-                      Rectangle{width:240px;height:120px;border-radius:10px;clip:true;background:Ink.bg;border-width:1px;border-color:Ink.line;
+                      Rectangle{width:240px;height:120px;border-radius:10px;clip:true;background:Ink.bg;border-width:1px;border-color:pic-only-touch.has-hover?Ink.accent.transparentize(0.45):Ink.line;
                          Image{width:parent.width;height:parent.height;source:row.pic;image-fit:contain;}
+                         // 由实际缩略图容器直接承载点击放大；左右自定义分区叠在其上层，命中优先于放大。
+                         pic-only-touch:=TouchArea{mouse-cursor:pointer;clicked=>{root.action("image",row.key,"","")}}
                       }
                       Rectangle{}
                    }
                    if row.has && row.body!="":HorizontalLayout{spacing:14px;
-                      Rectangle{width:148px;border-radius:10px;clip:true;background:Ink.bg;border-width:1px;border-color:Ink.line;
+                      Rectangle{width:148px;border-radius:10px;clip:true;background:Ink.bg;border-width:1px;border-color:pic-mix-touch.has-hover?Ink.accent.transparentize(0.45):Ink.line;
                          Image{width:parent.width;height:parent.height;source:row.pic;image-fit:contain;}
+                         pic-mix-touch:=TouchArea{mouse-cursor:pointer;clicked=>{root.action("image",row.key,"","")}}
                       }
                       Rectangle{clip:true;
                          Text{x:0;y:0;width:parent.width;height:parent.height;text:row.body;wrap:word-wrap;overflow:clip;font-size:15px;vertical-alignment:top;color:Ink.fg;}
@@ -851,43 +898,67 @@ export component Main inherits Window{
                       Rectangle{}
                    }
                 }
+                // 左右自定义分区置于内容与缩略图点击区上层，确保自定义热区始终优先响应。
                 Rectangle{
                    visible:root.zone-left-pct > 0;
                    x:0px;y:0px;width:parent.left-w;height:parent.height;
-                   background:left-touch.has-hover ? Ink.accent.transparentize(0.90) : transparent;
+                   background:left-touch.has-hover ? Ink.accent.transparentize(Ink.light ? 0.90 : 0.88) : transparent;
                    animate background { duration: 120ms; }
                    Rectangle{
                       x:5px;y:14px;width:4px;height:parent.height - 28px;border-radius:2px;
                       background:row.selected ? Ink.accent : left-touch.has-hover ? Ink.accent.transparentize(0.55) : transparent;
                       animate background { duration: 120ms; }
                    }
-                   if left-touch.has-hover && parent.width >= 44px && root.zone-left-action!="none":Txt{
-                      text:root.zone-hover-label(root.zone-left-action, row);
-                      color:Ink.accent;font-size:12px;font-weight:600;horizontal-alignment:center;
+                   if left-touch.has-hover && parent.width >= 44px && root.zone-left-action!="none":Rectangle{
+                      // 不透明主题底色 + 轻强调色胶囊，遮挡下方正文/图片并兼顾深浅色可读性。
+                      width:min(parent.width - 14px, 74px);
+                      height:26px;
+                      x:10px + (parent.width - 14px - self.width) / 2;
+                      y:(parent.height - self.height) / 2;
+                      border-radius:13px;
+                      background:Ink.light ? Ink.panel : Ink.bg;
+                      Rectangle{
+                         width:parent.width;height:parent.height;
+                         border-radius:13px;
+                         background:Ink.accent.transparentize(Ink.light ? 0.90 : 0.86);
+                         border-width:1px;
+                         border-color:Ink.accent.transparentize(0.45);
+                         Txt{
+                            x:2px;width:parent.width - 4px;height:parent.height;
+                            text:root.zone-hover-label(root.zone-left-action, row);
+                            color:Ink.accent;font-size:12px;font-weight:600;horizontal-alignment:center;
+                         }
+                      }
                    }
                    left-touch:=TouchArea{mouse-cursor:root.zone-left-action=="none"?default:pointer;clicked=>{root.run-zone-action(root.zone-left-action, row);}}
                 }
                 Rectangle{
-                   x:parent.left-w;y:0px;width:parent.width - parent.left-w - parent.right-w;height:parent.height;
-                   background:transparent;
-                   mid-touch:=TouchArea{mouse-cursor:root.zone-mid-action=="none"?default:pointer;clicked=>{root.run-zone-action(root.zone-mid-action, row);}}
-                }
-                Rectangle{
                    visible:root.zone-right-pct > 0;
                    x:parent.width - parent.right-w;y:0px;width:parent.right-w;height:parent.height;
-                   background:right-touch.has-hover ? Ink.accent.transparentize(0.90) : transparent;
+                   background:right-touch.has-hover ? Ink.accent.transparentize(Ink.light ? 0.90 : 0.88) : transparent;
                    animate background { duration: 120ms; }
-                   if right-touch.has-hover && parent.width >= 44px && root.zone-right-action!="none":Txt{
-                      text:root.zone-hover-label(root.zone-right-action, row);
-                      color:Ink.accent;font-size:12px;font-weight:600;horizontal-alignment:center;
+                   if right-touch.has-hover && parent.width >= 44px && root.zone-right-action!="none":Rectangle{
+                      // 不透明主题底色 + 轻强调色胶囊，遮挡下方正文/图片并兼顾深浅色可读性。
+                      width:min(parent.width - 12px, 74px);
+                      height:26px;
+                      x:(parent.width - self.width) / 2;
+                      y:(parent.height - self.height) / 2;
+                      border-radius:13px;
+                      background:Ink.light ? Ink.panel : Ink.bg;
+                      Rectangle{
+                         width:parent.width;height:parent.height;
+                         border-radius:13px;
+                         background:Ink.accent.transparentize(Ink.light ? 0.90 : 0.86);
+                         border-width:1px;
+                         border-color:Ink.accent.transparentize(0.45);
+                         Txt{
+                            x:2px;width:parent.width - 4px;height:parent.height;
+                            text:root.zone-hover-label(root.zone-right-action, row);
+                            color:Ink.accent;font-size:12px;font-weight:600;horizontal-alignment:center;
+                         }
+                      }
                    }
                    right-touch:=TouchArea{mouse-cursor:root.zone-right-action=="none"?default:pointer;clicked=>{root.run-zone-action(root.zone-right-action, row);}}
-                }
-                if row.has && row.body=="":Rectangle{x:20px;y:16px;width:240px;height:120px;background:transparent;
-                   TouchArea{mouse-cursor:pointer;clicked=>{root.action("image",row.key,"","")}}
-                }
-                if row.has && row.body!="":Rectangle{x:20px;y:16px;width:148px;height:parent.height - 56px - (row.comment!=""?38px:0px) - ((row.tags!=""||row.safe-url!="")?24px:0px);background:transparent;
-                   TouchArea{mouse-cursor:pointer;clicked=>{root.action("image",row.key,"","")}}
                 }
              }
           }

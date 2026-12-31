@@ -562,6 +562,9 @@ fn worker(
                     let _guard = WRITE.lock().unwrap();
                     let mut n = db.get(&key)?;
                     if body.trim().is_empty() && n.image_path.is_none() {
+                        on_main(move |u| {
+                            u.invoke_saved_draft(key.into(), body.into(), comment.into(), "未保存，正文不能为空".into());
+                        });
                         notify("正文不能为空");
                         return Ok(());
                     }
@@ -577,11 +580,16 @@ fn worker(
                         .insert(updated.id.clone(), updated.updated_at);
                     let key_cmp = updated.id.clone();
                     on_main(move |u| {
+                        u.invoke_saved_draft(
+                            updated.id.as_str().into(),
+                            updated.content.as_str().into(),
+                            updated.reflection.as_str().into(),
+                            "已自动保存".into(),
+                        );
                         let row = library::row_from_note(updated, None, String::new(), false);
                         if u.get_detail_open() && u.get_detail_row().key == key_cmp.as_str() {
                             // 自动保存返回时不覆盖输入框文本，避免冲掉保存期间继续输入的内容。
                             u.set_detail_row(row.clone());
-                            u.set_detail_save_state("已自动保存".into());
                         }
                         let model = u.get_rows();
                         for i in 0..model.row_count() {
@@ -593,10 +601,6 @@ fn worker(
                                     break;
                                 }
                             }
-                        }
-                        let m = u.get_mode();
-                        if (m == "stage" || m == "review") && u.get_query().is_empty() {
-                            u.set_stage_save_state("已自动保存".into());
                         }
                     });
                 }
@@ -1050,6 +1054,7 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
                     u.set_maximized(next);
                 }
                 _ => {
+                    u.invoke_flush_editors();
                     let _ = u.hide();
                     WINDOW.with(|cell| cell.replace(None));
                 }
