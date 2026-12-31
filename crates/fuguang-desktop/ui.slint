@@ -143,6 +143,8 @@ export component Main inherits Window{
  in-out property<string> url;in-out property<string> token;in-out property<string> folder;in-out property<string> state;
  in-out property<string> hidden-apps;
  in-out property<bool> include-old-review: true;
+ in-out property<bool> local-ocr: true;
+ callback toggle-ocr(bool);
  in-out property<bool> can-undo;
  in-out property<string> theme <=> Ink.theme;
  in property<image> art;
@@ -359,6 +361,11 @@ export component Main inherits Window{
        {name:"纯净深色",base:#0f1115,tint:#c6e3ba},
        {name:"纯净浅色",base:#f7f6f2,tint:#356345}
     ]:Swatch{name:item.name;base:item.base;tint:item.tint;choose(n)=>{root.choose-theme(n);}}
+ }
+ HorizontalLayout{height:38px;spacing:10px;
+    Btn{width:260px;active:root.local-ocr;label:root.local-ocr?"本地图片离线识别（OCR）：开":"本地图片离线识别（OCR）：关";
+       hit=>{root.local-ocr=!root.local-ocr;root.toggle-ocr(root.local-ocr);}}
+    Txt{text:"使用 Windows 内置离线引擎，不联网，关闭后零后台占用";color:Ink.dim;font-size:12px;}
  }
  Txt{text:"连接与备份";font-size:22px;height:38px;}
  Txt{text:"服务器地址";height:24px;}Field{height:44px;value<=>root.url;hint:"http://127.0.0.1:8787";}

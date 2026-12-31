@@ -45,6 +45,8 @@ pub struct Config {
     pub zone_right_action: String,
     #[serde(default = "default_card_height")]
     pub card_base_height: i32,
+    #[serde(default = "default_true")]
+    pub local_ocr: bool,
 }
 
 impl Config {
@@ -84,6 +86,7 @@ impl Default for Config {
             zone_mid_action: default_mid_action(),
             zone_right_action: default_right_action(),
             card_base_height: default_card_height(),
+            local_ocr: true,
         }
     }
 }

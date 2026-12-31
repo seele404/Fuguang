@@ -20,9 +20,12 @@ use tray_icon::{
 slint::include_modules!();
 mod mcp;
 mod native;
+mod ocr;
 mod sync;
 mod theme;
 static WRITE: Mutex<()> = Mutex::new(());
+// 后台离线 OCR 通道，开关关闭时不拉起外部进程。
+static OCR_TX: Mutex<Option<mpsc::Sender<ocr::OcrMsg>>> = Mutex::new(None);
 // 保存当前复盘快照中每条记录的 updated_at，用于并发修改保护。
 static REVIEW_VERSIONS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, i64>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
@@ -100,14 +103,21 @@ fn notify(s: &str) {
     let t = s.to_owned();
     let _ = slint::invoke_from_event_loop(move || native::toast(&t));
 }
-fn store(db: &Db, mut n: Note) -> Result<()> {
+fn store(db: &Db, mut n: Note) -> Result<Note> {
     let _guard = WRITE.lock().unwrap();
     // 命中隐私规则时在落盘前清除来源标题，避免敏感标题进入索引、导出与同步。
     if db.is_title_hidden(&n.source_app).unwrap_or(false) {
         n.source_title.clear();
     }
-    db.save(n, true, false)?;
-    Ok(())
+    db.save(n, true, false)
+}
+
+fn enqueue_ocr(note: &Note) {
+    if note.image_path.is_some() {
+        if let Some(tx) = OCR_TX.lock().unwrap().as_ref() {
+            let _ = tx.send(ocr::OcrMsg::Note(note.id.clone()));
+        }
+    }
 }
 
 fn quick(n: Note, p: Option<Pixels>, s: Sender) -> Result<()> {
@@ -511,12 +521,14 @@ fn worker(
                         _ => "已拾入浮光",
                     };
                     n.hashtags();
-                    store(&db, n)?;
+                    let saved = store(&db, n)?;
+                    enqueue_ocr(&saved);
                     notify(msg)
                 }
                 Job::Save(mut n) => {
                     n.hashtags();
-                    store(&db, n)?;
+                    let saved = store(&db, n)?;
+                    enqueue_ocr(&saved);
                     notify("已拾入浮光")
                 }
                 Job::QuickPaste => {
@@ -527,7 +539,8 @@ fn worker(
                         "已贴入剪贴板文字"
                     };
                     n.hashtags();
-                    store(&db, n)?;
+                    let saved = store(&db, n)?;
+                    enqueue_ocr(&saved);
                     notify(msg);
                 }
                 Job::SaveDetail { key, body, comment } => {
@@ -684,6 +697,7 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
         let c = cfg.borrow();
         theme::apply(&main, theme::name(&c));
         main.set_include_old_review(c.include_old_review);
+        main.set_local_ocr(c.local_ocr);
         main.set_zone_left_pct(c.zone_left_pct);
         main.set_zone_right_pct(c.zone_right_pct);
         main.set_zone_left_action(c.zone_left_action.as_str().into());
@@ -953,6 +967,18 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
         });
         let _ = layout_tx.send(Job::Appearance(snapshot));
     });
+    let ocr_toggle_tx = tx.clone();
+    main.on_toggle_ocr(move |enabled| {
+        let snapshot = CONFIG.with(|c| {
+            let mut cfg = c.borrow_mut();
+            cfg.local_ocr = enabled;
+            cfg.clone()
+        });
+        let _ = ocr_toggle_tx.send(Job::Appearance(snapshot));
+        if let Some(otx) = OCR_TX.lock().unwrap().as_ref() {
+            let _ = otx.send(ocr::OcrMsg::SetEnabled(enabled));
+        }
+    });
     main.on_persist(move || {
         if let Some(u) = w.upgrade() {
             let mut cfg = sync::Config {
@@ -968,6 +994,7 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
                 zone_mid_action: u.get_zone_mid_action().into(),
                 zone_right_action: u.get_zone_right_action().into(),
                 card_base_height: u.get_card_base_height(),
+                local_ocr: u.get_local_ocr(),
             };
             cfg.sanitized_layout();
             let hidden_apps: String = u.get_hidden_apps().into();
@@ -1049,6 +1076,11 @@ fn main() -> Result<()> {
         let mut changed = false;
         let state =
             sync::sync(&base, &mut changed).unwrap_or_else(|e| format!("同步或备份失败 {e}"));
+        if changed {
+            if let Some(otx) = OCR_TX.lock().unwrap().as_ref() {
+                let _ = otx.send(ocr::OcrMsg::Backfill);
+            }
+        }
         let _ = slint::invoke_from_event_loop(move || {
             STATUS.with(|s| s.replace(state.clone()));
             WINDOW.with(|cell| {
@@ -1080,6 +1112,9 @@ fn main() -> Result<()> {
             }
         });
         let config = sync::config(&root);
+        let ocr_sender = ocr::spawn_worker(root.clone(), config.local_ocr, wake.clone());
+        let _ = ocr_sender.send(ocr::OcrMsg::Backfill);
+        *OCR_TX.lock().unwrap() = Some(ocr_sender);
         let t = s.clone();
         let _ = slint::invoke_from_event_loop(move || {
             CONFIG.with(|c| c.replace(config));
