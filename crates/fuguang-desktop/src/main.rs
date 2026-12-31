@@ -407,7 +407,7 @@ fn worker(
                     let _ = wake.try_send(());
                     on_main(move |u| {
                         u.set_can_undo(can_undo);
-                        if !u.get_review() {
+                        if u.get_mode() != "review" {
                             return;
                         }
                         let model = u.get_rows();
@@ -445,7 +445,7 @@ fn worker(
                         let _ = wake.try_send(());
                         on_main(move |u| {
                             u.set_can_undo(can_undo);
-                            if !u.get_review() {
+                            if u.get_mode() != "review" {
                                 return;
                             }
                             let row = library::row_from_note(restored, None, String::new(), false);
@@ -523,12 +523,22 @@ fn worker(
                     n.hashtags();
                     let saved = store(&db, n)?;
                     enqueue_ocr(&saved);
+                    on_main(|u| {
+                        if u.get_mode() == "stage" && u.get_query().is_empty() {
+                            u.set_pos(0);
+                        }
+                    });
                     notify(msg)
                 }
                 Job::Save(mut n) => {
                     n.hashtags();
                     let saved = store(&db, n)?;
                     enqueue_ocr(&saved);
+                    on_main(|u| {
+                        if u.get_mode() == "stage" && u.get_query().is_empty() {
+                            u.set_pos(0);
+                        }
+                    });
                     notify("已拾入浮光")
                 }
                 Job::QuickPaste => {
@@ -541,6 +551,11 @@ fn worker(
                     n.hashtags();
                     let saved = store(&db, n)?;
                     enqueue_ocr(&saved);
+                    on_main(|u| {
+                        if u.get_mode() == "stage" && u.get_query().is_empty() {
+                            u.set_pos(0);
+                        }
+                    });
                     notify(msg);
                 }
                 Job::SaveDetail { key, body, comment } => {
@@ -562,11 +577,26 @@ fn worker(
                         .insert(updated.id.clone(), updated.updated_at);
                     let key_cmp = updated.id.clone();
                     on_main(move |u| {
+                        let row = library::row_from_note(updated, None, String::new(), false);
                         if u.get_detail_open() && u.get_detail_row().key == key_cmp.as_str() {
-                            let row = library::row_from_note(updated, None, String::new(), false);
                             // 自动保存返回时不覆盖输入框文本，避免冲掉保存期间继续输入的内容。
-                            u.set_detail_row(row);
+                            u.set_detail_row(row.clone());
                             u.set_detail_save_state("已自动保存".into());
+                        }
+                        let model = u.get_rows();
+                        for i in 0..model.row_count() {
+                            if let Some(existing) = model.row_data(i) {
+                                if existing.key == key_cmp.as_str() {
+                                    let mut next = row.clone();
+                                    next.pic = existing.pic;
+                                    model.set_row_data(i, next);
+                                    break;
+                                }
+                            }
+                        }
+                        let m = u.get_mode();
+                        if (m == "stage" || m == "review") && u.get_query().is_empty() {
+                            u.set_stage_save_state("已自动保存".into());
                         }
                     });
                 }
@@ -675,8 +705,8 @@ fn worker(
             }
             let _ = wake.try_send(());
             on_main(|u| {
-                // 复盘模式下冻结快照，避免保存批注或后台同步刷掉当前卡片顺序。
-                if !u.get_review() {
+                // 旧光模式保持冻结快照；画册与列表均正常刷新。
+                if u.get_mode() != "review" || !u.get_query().is_empty() {
                     u.invoke_refresh();
                 }
             });
@@ -713,8 +743,12 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
     let r = reads.clone();
     main.on_refresh(move || {
         if let Some(u) = w.upgrade() {
-            // 复盘模式由冻结快照管理，不接收常规列表刷新。
-            if u.window().is_visible() && !u.get_review() {
+            if !u.window().is_visible() {
+                return;
+            }
+            if u.get_mode() == "stage" && u.get_query().is_empty() {
+                let _ = r.send(Read::Stage);
+            } else if u.get_mode() == "list" || !u.get_query().is_empty() {
                 let _ = r.send(Read::List(Query::from(&u)));
             }
         }

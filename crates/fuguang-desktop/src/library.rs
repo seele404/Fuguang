@@ -20,7 +20,7 @@ impl Query {
         Self {
             rev: REV.fetch_add(1, Ordering::Relaxed) + 1,
             page: u.get_page().max(0),
-            review: u.get_review(),
+            review: false,
             filter: u.get_filter().into(),
             q: u.get_query().into(),
             ignore_time: u.get_ignore_time(),
@@ -115,7 +115,8 @@ impl Query {
             rows.push((hit, pic))
         }
         on_main(move |u| {
-            if self.stale() || !u.window().is_visible() || self.review != u.get_review() {
+            let in_list = u.get_mode() == "list" || !u.get_query().is_empty();
+            if self.stale() || !u.window().is_visible() || !in_list {
                 return;
             }
             u.set_time_chip(time_chip.unwrap_or_default().into());
@@ -324,6 +325,7 @@ pub fn format_meta(n: &Note) -> String {
 
 pub enum Read {
     List(Query),
+    Stage,
     Detail(String),
     ReviewDeck {
         exclude_ids: Vec<String>,
@@ -343,6 +345,43 @@ pub fn worker(root: PathBuf, rx: mpsc::Receiver<Read>) -> Result<()> {
         let res = (|| -> Result<()> {
             match request {
                 Read::List(q) => q.update(&db, &dir)?,
+                Read::Stage => {
+                    let sp = SearchParams {
+                        limit: 100,
+                        offset: 0,
+                        ..Default::default()
+                    };
+                    let (found, _) = db.search(&sp)?;
+                    let labels = db
+                        .0
+                        .prepare_cached("SELECT DISTINCT value FROM notes,json_each(j,'$.tags') WHERE json_extract(j,'$.deleted_at') IS NULL ORDER BY value")?
+                        .query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    on_main(move |u| {
+                        if !u.window().is_visible()
+                            || u.get_mode() != "stage"
+                            || !u.get_query().is_empty()
+                        {
+                            return;
+                        }
+                        let rows: Vec<Row> = found
+                            .into_iter()
+                            .map(|h| row_from_note(h.note, None, String::new(), false))
+                            .collect();
+                        let has_rows = !rows.is_empty();
+                        u.set_rows(ModelRc::new(VecModel::from(rows)));
+                        u.set_labels(ModelRc::new(VecModel::from(
+                            labels.into_iter().map(Into::into).collect::<Vec<_>>(),
+                        )));
+                        u.invoke_clamp_pos();
+                        if has_rows {
+                            u.invoke_preview(u.get_pos());
+                        } else {
+                            u.set_review_pic(slint::Image::default());
+                            u.set_stage_has_nearby(false);
+                        }
+                    });
+                }
                 Read::Detail(key) => {
                     let n = db.get(&key)?;
                     let has_nearby = !db
@@ -378,7 +417,7 @@ pub fn worker(root: PathBuf, rx: mpsc::Receiver<Read>) -> Result<()> {
                         }
                     }
                     on_main(move |u| {
-                        if !u.window().is_visible() || !u.get_review() {
+                        if !u.window().is_visible() || u.get_mode() != "review" {
                             return;
                         }
                         let rows: Vec<Row> = deck
@@ -396,15 +435,22 @@ pub fn worker(root: PathBuf, rx: mpsc::Receiver<Read>) -> Result<()> {
                 }
                 Read::Preview(i, key) => {
                     let n = db.get(&key)?;
-                    let p = pixels(&dir, n.thumb_path.as_ref());
+                    let has_nearby = !db
+                        .nearby(&key, 20 * 60 * 1000, 1, None)
+                        .unwrap_or_default()
+                        .is_empty();
+                    let p = pixels(&dir, n.image_path.as_ref().or(n.thumb_path.as_ref()));
                     on_main(move |u| {
-                        if u.get_review()
+                        let m = u.get_mode();
+                        let on_stage = (m == "stage" || m == "review") && u.get_query().is_empty();
+                        if on_stage
                             && u.get_pos() == i
                             && u.get_rows()
                                 .row_data(i as usize)
                                 .is_some_and(|r| r.key == key.as_str())
                         {
-                            u.set_review_pic(picture(p))
+                            u.set_review_pic(picture(p));
+                            u.set_stage_has_nearby(has_nearby);
                         }
                     })
                 }

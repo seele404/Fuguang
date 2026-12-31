@@ -87,27 +87,31 @@ component WinBtn inherits Rectangle {
 component Btn inherits Rectangle {
  in property<string> label;
  in property<bool> active;
+ in property<int> font-px: 13;
  out property<bool> hovered: touch.has-hover;
  callback hit();
  callback hover-changed(bool);
  changed hovered => { root.hover-changed(self.hovered); }
- min-height: 32px; min-width: 32px;
+ min-height: 30px; min-width: 30px;
  border-radius: 8px;
  background: active ? Ink.accent.transparentize(0.88) : touch.has-hover ? Ink.line : transparent;
  animate background { duration: 135ms; }
- Txt {text:root.label; horizontal-alignment:center;color: root.active || touch.has-hover ? Ink.accent : Ink.dim;}
+ Txt {text:root.label; font-size: root.font-px * 1px; horizontal-alignment:center; color: root.active || touch.has-hover ? Ink.accent : Ink.dim;}
  touch:=TouchArea{mouse-cursor:pointer;clicked=>{root.hit()}}
 }
 component Field inherits Rectangle{
  in-out property<string> value;
  in property<string> hint;
  in property<bool> secret;
+ in property<length> radius: 9px;
+ in property<int> font-px: 14;
  callback edit(string);callback enter();
  out property<bool> editing: i.has-focus;
  forward-focus: i;
- min-height:36px; border-radius:9px; border-width:1px;border-color:i.has-focus ? Ink.accent : Ink.line;
- if value=="": Txt{x:12px;width:parent.width - 24px;text:root.hint;color:Ink.dim;}
- i:=TextInput{x:12px;width:parent.width - 24px;height:parent.height; text<=>root.value;color:Ink.fg;single-line:true;vertical-alignment:center; font-size:14px;
+ min-height:32px; border-radius:root.radius; border-width:1px; border-color:i.has-focus ? Ink.accent : Ink.line;
+ background: transparent;
+ if value=="": Txt{x:12px;width:parent.width - 24px;text:root.hint;color:Ink.dim;font-size:root.font-px * 1px;}
+ i:=TextInput{x:12px;width:parent.width - 24px;height:parent.height; text<=>root.value;color:Ink.fg;single-line:true;vertical-alignment:center; font-size:root.font-px * 1px;
  input-type:root.secret ? password : text;
  edited=>{root.edit(self.text)}accepted=>{root.enter()}}
 }
@@ -149,8 +153,13 @@ export component Main inherits Window{
  in-out property<string> theme <=> Ink.theme;
  in property<image> art;
  callback choose-theme(string);
- private property<bool> illustrated: Ink.nature && !review && !settings && query=="";
- in-out property<string> query;in-out property<string> filter:"全部";in-out property<bool> review;
+ // 单一视图状态：画册（默认居中单卡）、列表（轻量检索/筛选）、旧光（5张有限复盘）。
+ in-out property<string> mode: "stage";
+ private property<bool> settings;
+ private property<bool> show-list: !settings && (mode=="list" || query!="");
+ private property<bool> show-stage: !settings && !show-list;
+ private property<bool> illustrated: Ink.nature && !settings && query=="";
+ in-out property<string> query;in-out property<string> filter:"全部";
  in-out property<bool> ignore-time;
  in-out property<bool> ignore-device;
  in-out property<bool> ignore-image;
@@ -173,14 +182,25 @@ export component Main inherits Window{
  in-out property<string> pack-stats;
  in-out property<[ScopeRow]> scopes;
  in-out property<image> large;in-out property<bool> zoom;
- private property<bool> settings;
  in-out property<int> pos;
  in-out property<int> page;
  in property<bool> more;
  in property<image> review-pic;
  callback preview(int);
  private property<length> feed-y;
+ private property<length> stage-y;
  private property<bool> switching;
+ // 主舞台（画册/旧光共用）编辑状态。
+ in-out property<string> stage-body;
+ in-out property<string> stage-comment;
+ in-out property<bool> stage-has-nearby;
+ in-out property<string> stage-save-state: "自动保存已就绪";
+ private property<string> stage-key;
+ private property<bool> stage-dirty;
+ private property<bool> stage-editing-body;
+ private property<bool> stage-editing-comment;
+ private property<string> stage-tip;
+ // 列表弹窗详情编辑状态。
  in-out property<bool> detail-open;
  in-out property<Row> detail-row;
  in-out property<string> detail-body;
@@ -205,14 +225,25 @@ export component Main inherits Window{
  private property<Row> current: !switching && pos >= 0 && pos < rows.length ? rows[pos] : empty-row;
  private property<string> current-id: current.key;
  changed current-id => {
-    thought.value = current.comment;
-    detail.viewport-y = 0px;
-    if (review && !switching && current-id != "") {
+    // 切换卡片前先冲刷上一张未落盘的编辑，避免内容串卡或丢失。
+    if (stage-dirty && stage-key != "" && stage-key != current-id) {
+       stage-dirty = false;
+       root.save-detail(stage-key, stage-body, stage-comment);
+    }
+    stage-key = current-id;
+    stage-body = current.body;
+    stage-comment = current.comment;
+    stage-dirty = false;
+    stage-has-nearby = false;
+    stage-save-state = "自动保存已就绪";
+    stage-tip = "";
+    stage-y = 0px;
+    if (mode=="review" && !switching && current-id != "") {
        review-action("shown", current-id);
     }
  }
  changed pos => {
-    if (review && !switching && pos >= 0 && pos < rows.length) { preview(pos); }
+    if (show-stage && !switching && pos >= 0 && pos < rows.length) { preview(pos); }
  }
  changed zoom => { if (!zoom) { large = empty-row.pic; } }
  changed detail-open => { if (!detail-open) { detail-pic = empty-row.pic; detail-tip = ""; } }
@@ -246,21 +277,51 @@ export component Main inherits Window{
     else if (act=="archive") { root.action(r.archived?"恢复":"归档", r.key, "", ""); }
     else if (act=="sync") { root.action("local_only", r.key, "", ""); }
  }
+ pure function next-source-filter(f:string) -> string {
+    return f=="桌面软件" ? "手机拍照"
+         : f=="手机拍照" ? "手机截屏"
+         : f=="手机截屏" ? "手机图片"
+         : f=="手机图片" ? "手机文字"
+         : f=="手机文字" ? "全部"
+         : "桌面软件";
+ }
+ pure function is-source-filter(f:string) -> bool {
+    return f=="桌面软件" || f=="手机拍照" || f=="手机截屏" || f=="手机图片" || f=="手机文字";
+ }
  public function select-page(p:string){
-    settings=false; review=false; filter=p; pos=0; page=0; feed-y=0px; refresh();
+    root.flush-stage();
+    settings=false; mode="list"; filter=p; pos=0; page=0; feed-y=0px; refresh();
+ }
+ function enter-stage(){
+    root.flush-stage();
+    switching=true; settings=false; mode="stage"; query=""; pos=0; page=0; keys.focus(); refresh();
+ }
+ function enter-list(){
+    root.flush-stage();
+    switching=true; settings=false; mode="list"; page=0; feed-y=0px; keys.focus(); refresh();
  }
  function begin-review(){
-    switching=true; settings=false; review=true; pos=0; page=0; feed-y=0px;
-    thought.value=""; keys.focus(); review-action("open", "");
+    root.flush-stage();
+    switching=true; settings=false; mode="review"; query=""; pos=0; page=0;
+    keys.focus(); review-action("open", "");
  }
- function end-review(){
-    switching=true; review=false; page=0; feed-y=0px; keys.focus(); refresh();
+ // 仅在对应编辑区打开且存在未保存改动时运行防抖自动保存，静息零开销。
+ stage-auto-save := Timer {
+    interval: 700ms;
+    running: root.show-stage && root.stage-dirty && root.stage-key != "";
+    triggered => { root.flush-stage(); }
  }
- // 仅在详情弹层打开且有未保存改动时运行防抖自动保存，平时零开销。
  auto-save-timer := Timer {
     interval: 700ms;
     running: root.detail-open && root.detail-dirty;
     triggered => { root.flush-detail(); }
+ }
+ function flush-stage() {
+    if (stage-dirty && stage-key != "") {
+       stage-dirty = false;
+       stage-save-state = "正在保存…";
+       root.save-detail(stage-key, stage-body, stage-comment);
+    }
  }
  function flush-detail() {
     if (detail-open && detail-dirty && detail-row.key != "") {
@@ -280,12 +341,9 @@ export component Main inherits Window{
     root.action("detail", r.key, "", "");
  }
  public function clamp-pos(){pos=max(0,min(pos,rows.length - 1));switching=false;}
- if !root.review:Rectangle{x:0;y:0;width:194px;height:parent.height;background:Ink.rail;
-    Rectangle{x:parent.width - 1px;width:1px;background:Ink.line;}
- }
  // 只画在工具栏下方的右侧留白，图片本身不参与鼠标命中。
- if root.illustrated:Image{source:root.art;width:min(320px,parent.width * 0.36);height:self.width / 3;
-    x:parent.width - self.width;y:54px;image-fit:contain;opacity:Ink.shade?0.48:Ink.pink?0.84:0.92;}
+ if root.illustrated:Image{source:root.art;width:min(320px,parent.width * 0.34);height:self.width / 3;
+    x:parent.width - self.width;y:54px;image-fit:contain;opacity:Ink.shade?0.44:Ink.pink?0.80:0.88;}
  forward-focus:keys;
  keys:=FocusScope{
  key-pressed(e)=>{
@@ -294,13 +352,14 @@ export component Main inherits Window{
     else if(root.pack-open){root.pack-open=false;}
     else if(root.nearby-open){root.nearby-open=false;}
     else if(root.detail-open){root.close-detail();}
-    else if(root.review){root.end-review();}
-    else {root.settings=false;}
+    else if(root.settings){root.settings=false;}
+    else if(root.query!=""){root.query="";root.refresh();}
+    else if(root.mode=="review"){root.enter-stage();}
     return accept;
  }
  // 模态预览、文字输入与按住不放均不得误触删除或归档。
  if(root.zoom || root.pack-open || root.nearby-open || root.detail-open){return accept;}
- if(!root.review && !root.settings && !root.search-editing){
+ if(root.show-list && !root.search-editing){
     if(e.modifiers.control && (e.text=="v" || e.text=="V") && !e.repeat){
        root.quick-action("paste");
        return accept;
@@ -310,434 +369,545 @@ export component Main inherits Window{
        return accept;
     }
  }
- if(root.review && !thought.editing){
+ if(root.show-stage && !root.stage-editing-body && !root.stage-editing-comment && !root.search-editing){
     if(e.modifiers.control && (e.text=="z" || e.text=="Z") && !e.repeat){
-       root.review-action("undo","");
+       if(root.mode=="review"){root.review-action("undo","");}
+       else if(root.list-undo-msg!=""){root.list-undo();}
+       return accept;
+    }
+    if(root.mode=="stage" && e.modifiers.control && (e.text=="v" || e.text=="V") && !e.repeat){
+       root.quick-action("paste");
        return accept;
     }
     if(root.current-id!="" && !e.modifiers.alt && !e.modifiers.control && !e.modifiers.meta){
-       if(e.text==Key.RightArrow){root.pos=min(root.rows.length - 1,root.pos+1);return accept;}
-       if(e.text==Key.LeftArrow){root.pos=max(0,root.pos - 1);return accept;}
-       if(e.repeat){return accept;}
-       if(e.text==" "){root.review-action("snooze",root.current-id);return accept;}
-       if(e.text=="e"){root.review-action("archive",root.current-id);return accept;}
-       if(e.text=="d"){root.review-action("delete",root.current-id);return accept;}
-       if(e.text=="n"){thought.focus();return accept;}
+       if(e.text==Key.RightArrow){root.flush-stage();root.pos=min(root.rows.length - 1,root.pos+1);return accept;}
+       if(e.text==Key.LeftArrow){root.flush-stage();root.pos=max(0,root.pos - 1);return accept;}
+       if(root.mode=="review"){
+          if(e.repeat){return accept;}
+          if(e.text==" "){root.flush-stage();root.review-action("snooze",root.current-id);return accept;}
+          if(e.text=="e"){root.flush-stage();root.review-action("archive",root.current-id);return accept;}
+          if(e.text=="d"){root.flush-stage();root.review-action("delete",root.current-id);return accept;}
+          if(e.text=="n"){stage-note-input.focus();return accept;}
+       }
     }
  }
  return reject;}
  VerticalLayout{
- HorizontalLayout{height:54px;padding-left:22px;padding-right:10px;spacing:4px;
- Rectangle{width:24px;Rectangle{y:(parent.height - 24px)/2;width:24px;height:24px;border-radius:12px;border-width:1.5px;border-color:Ink.accent;
- Rectangle{x:16px;y:0;width:8px;height:8px;border-radius:4px;background:Ink.accent;}}}
- Txt{text:"  浮光";font-size:21px;font-weight:600;color:Ink.fg;width:90px;}
- TouchArea{pointer-event(e)=>{if(e.kind==PointerEventKind.down && e.button==PointerEventButton.left){root.system("drag");}}}
- WinBtn{kind:"min";hit=>{root.system("min")}}
- WinBtn{kind:"max";restored:root.maximized;hit=>{root.system("max")}}
- WinBtn{kind:"close";hit=>{root.system("hide")}}
+ // 极简顶部导航栏：无常驻侧栏，把整个窗口留给主卡片与呼吸感。
+ HorizontalLayout{height:54px;padding-left:20px;padding-right:10px;spacing:8px;
+    Rectangle{width:22px;Rectangle{y:(parent.height - 22px)/2;width:22px;height:22px;border-radius:11px;border-width:1.5px;border-color:Ink.accent;
+       Rectangle{x:14px;y:0;width:7px;height:7px;border-radius:3.5px;background:Ink.accent;}}}
+    Txt{text:"浮光";font-size:18px;font-weight:600;color:Ink.fg;width:44px;}
+    Rectangle{width:4px;}
+    Rectangle{height:30px;y:(parent.height - 30px)/2;width:1px;background:Ink.line;}
+    Rectangle{width:2px;}
+    Btn{width:54px;y:(parent.height - 30px)/2;height:30px;active:!root.settings && root.mode=="stage" && root.query=="";label:"画册";hit=>{root.enter-stage();}}
+    Btn{width:54px;y:(parent.height - 30px)/2;height:30px;active:!root.settings && (root.mode=="list" || root.query!="");label:"列表";hit=>{root.enter-list();}}
+    Btn{width:54px;y:(parent.height - 30px)/2;height:30px;active:!root.settings && root.mode=="review" && root.query=="";label:"旧光";hit=>{root.begin-review();}}
+    Rectangle{width:6px;}
+    search-field:=Field{width:220px;y:(parent.height - 32px)/2;height:32px;radius:16px;font-px:13;value<=>root.query;hint:"搜词、上周、手机拍的…";
+       changed editing => { root.search-editing = self.editing; }
+       edit(v)=>{root.ignore-time=false;root.ignore-device=false;root.ignore-image=false;root.page=0;root.feed-y=0px;root.refresh()}}
+    TouchArea{pointer-event(e)=>{if(e.kind==PointerEventKind.down && e.button==PointerEventButton.left){root.system("drag");}}}
+    Btn{width:68px;y:(parent.height - 30px)/2;height:30px;label:"+ 记一句";hit=>{root.quick-action("new");}}
+    Btn{width:48px;y:(parent.height - 30px)/2;height:30px;active:root.settings;label:"设置";hit=>{root.flush-stage();root.settings=!root.settings;}}
+    WinBtn{kind:"min";hit=>{root.system("min")}}
+    WinBtn{kind:"max";restored:root.maximized;hit=>{root.system("max")}}
+    WinBtn{kind:"close";hit=>{root.system("hide")}}
  }
- HorizontalLayout{padding:18px;spacing:22px;
- if !root.review:VerticalLayout{width:164px;spacing:6px;
- for item in ["全部","待复盘","已归档"]:Btn{height:40px;label:item=="全部"?"最近收录":item;active:root.filter==item&&!root.settings;hit=>{root.select-page(item)}}
- Txt{text:"    来 源";height:44px;color:Ink.dim;font-size:12px;}
- for item in ["桌面软件","手机拍照","手机截屏","手机图片","手机文字"]:Btn{height:34px;label:item;active:root.filter==item&&!root.settings;hit=>{root.select-page(item)}}
- if root.labels.length > 0:Txt{text:"    标 签";height:40px;color:Ink.dim;font-size:12px;}
- if root.labels.length > 0:ScrollView{VerticalLayout{for t in root.labels:Btn{height:34px;label:"#"+t;active:root.filter=="#"+t&&!root.settings;hit=>{root.select-page("#"+t)}}Rectangle{}}}
- if root.labels.length == 0:Rectangle{}
- Btn{height:38px;active:root.settings;label:"设置   ·   "+root.state;hit=>{root.settings=true;}}
- }
- if root.settings:ScrollView{viewport-width:self.visible-width;VerticalLayout{padding:24px;spacing:14px;
- Txt{text:"外观主题（立即生效，仅保存在本机）";font-size:16px;height:28px;}
- HorizontalLayout{height:46px;spacing:10px;
-    for item in [
-       {name:"晨纸海棠",base:#fcf8f4,tint:#b86470},
-       {name:"夜墨白梅",base:#101413,tint:#acccb3},
-       {name:"窗外树影",base:#f8f7f3,tint:#456037}
-    ]:Swatch{name:item.name;base:item.base;tint:item.tint;choose(n)=>{root.choose-theme(n);}}
- }
- HorizontalLayout{height:46px;spacing:10px;
-    for item in [
-       {name:"秋夜银杏",base:#101528,tint:#f1ba65},
-       {name:"纯净深色",base:#0f1115,tint:#c6e3ba},
-       {name:"纯净浅色",base:#f7f6f2,tint:#356345}
-    ]:Swatch{name:item.name;base:item.base;tint:item.tint;choose(n)=>{root.choose-theme(n);}}
- }
- HorizontalLayout{height:38px;spacing:10px;
-    Btn{width:260px;active:root.local-ocr;label:root.local-ocr?"本地图片离线识别（OCR）：开":"本地图片离线识别（OCR）：关";
-       hit=>{root.local-ocr=!root.local-ocr;root.toggle-ocr(root.local-ocr);}}
-    Txt{text:"使用 Windows 内置离线引擎，不联网，关闭后零后台占用";color:Ink.dim;font-size:12px;}
- }
- Txt{text:"连接与备份";font-size:22px;height:38px;}
- Txt{text:"服务器地址";height:24px;}Field{height:44px;value<=>root.url;hint:"http://127.0.0.1:8787";}
- Txt{text:"Bearer Token";height:24px;}Field{height:44px;value<=>root.token;secret:true;}
- Txt{text:"Markdown 自动备份目录";height:24px;}Field{height:44px;value<=>root.folder;hint:"本地或坚果云文件夹";}
- Btn{height:42px;active:true;label:"保存并立即同步";hit=>{root.persist()}}
- Txt{text:root.state;color:Ink.accent;height:24px;}
- Btn{height:36px;active:root.advanced-settings;
-    label:root.advanced-settings?"▾ 收起高级设置":"▸ 展开高级设置（卡片区域规划 / 隐私 / 复盘 / MCP）";
-    hit=>{root.advanced-settings=!root.advanced-settings;}}
- if root.advanced-settings:VerticalLayout{spacing:14px;
- HorizontalLayout{height:34px;spacing:10px;
-    Txt{text:"卡片区域规划（拖动分割线调宽度/高度，点击区块切换动作）";font-size:16px;}
-    Btn{width:108px;label:"恢复默认规划";hit=>{
-       root.zone-left-pct=10; root.zone-right-pct=10;
-       root.zone-left-action="select"; root.zone-mid-action="detail"; root.zone-right-action="archive";
-       root.card-base-height=136; root.save-layout();
-    }}
- }
- Rectangle{height:root.card-base-height * 1px + 18px;background:transparent;
-    card-box:=Rectangle{
-       x:0px;y:0px;width:parent.width;height:root.card-base-height * 1px;
-       border-radius:16px;background:Ink.panel;border-width:1px;border-color:Ink.line;clip:true;
-       // 左区预览
-       if root.zone-left-pct > 0:Rectangle{
-          x:0px;y:0px;width:parent.width * root.zone-left-pct / 100;height:parent.height;
-          background:zl-touch.has-hover?Ink.accent.transparentize(0.76):Ink.accent.transparentize(0.86);
-          zl-touch:=TouchArea{mouse-cursor:pointer;clicked=>{root.zone-left-action=root.next-zone-action(root.zone-left-action);root.save-layout();}}
-          if parent.width >= 54px:VerticalLayout{
-             Rectangle{}
-             Txt{text:"左区";font-size:11px;color:Ink.dim;horizontal-alignment:center;height:16px;}
-             Txt{text:root.zone-label(root.zone-left-action);font-size:13px;font-weight:600;color:Ink.accent;horizontal-alignment:center;height:20px;}
-             Txt{text:root.zone-left-pct+"%";font-size:11px;color:Ink.dim;horizontal-alignment:center;height:16px;}
-             Rectangle{}
-          }
-       }
-       // 中区预览
-       Rectangle{
-          x:parent.width * root.zone-left-pct / 100;
-          y:0px;
-          width:parent.width * (100 - root.zone-left-pct - root.zone-right-pct) / 100;
-          height:parent.height;
-          background:zm-touch.has-hover?Ink.line:transparent;
-          zm-touch:=TouchArea{mouse-cursor:pointer;clicked=>{root.zone-mid-action=root.next-zone-action(root.zone-mid-action);root.save-layout();}}
-          VerticalLayout{
-             Rectangle{}
-             Txt{text:"中区 · "+root.zone-label(root.zone-mid-action);font-size:14px;font-weight:600;color:Ink.fg;horizontal-alignment:center;height:22px;}
-             Txt{text:"占比 "+(100 - root.zone-left-pct - root.zone-right-pct)+"%   ·   点击切换动作";font-size:12px;color:Ink.dim;horizontal-alignment:center;height:18px;}
-             Rectangle{}
-          }
-       }
-       // 右区预览
-       if root.zone-right-pct > 0:Rectangle{
-          x:parent.width - parent.width * root.zone-right-pct / 100;
-          y:0px;width:parent.width * root.zone-right-pct / 100;height:parent.height;
-          background:zr-touch.has-hover?Ink.accent.transparentize(0.80):Ink.accent.transparentize(0.90);
-          zr-touch:=TouchArea{mouse-cursor:pointer;clicked=>{root.zone-right-action=root.next-zone-action(root.zone-right-action);root.save-layout();}}
-          if parent.width >= 54px:VerticalLayout{
-             Rectangle{}
-             Txt{text:"右区";font-size:11px;color:Ink.dim;horizontal-alignment:center;height:16px;}
-             Txt{text:root.zone-label(root.zone-right-action);font-size:13px;font-weight:600;color:Ink.accent;horizontal-alignment:center;height:20px;}
-             Txt{text:root.zone-right-pct+"%";font-size:11px;color:Ink.dim;horizontal-alignment:center;height:16px;}
-             Rectangle{}
-          }
-       }
-       // 左分割拖动把手（固定使用父容器 x + 鼠标相对偏移，避免抖动）
-       Rectangle{
-          x:card-box.width * root.zone-left-pct / 100 - 7px;y:0px;width:14px;height:parent.height;background:transparent;
-          Rectangle{x:6px;y:0px;width:2px;height:parent.height;background:Ink.accent.transparentize(0.55);}
-          Rectangle{x:5px;y:(parent.height - 34px)/2;width:4px;height:34px;border-radius:2px;background:Ink.accent;}
-          hl:=TouchArea{
-             mouse-cursor:ew-resize;
-             moved=>{
-                if (self.pressed) {
-                   root.zone-left-pct = max(0, min(40, min(70 - root.zone-right-pct, round((parent.x + self.mouse-x) / max(1px, card-box.width) * 100.0))));
-                }
-             }
-             pointer-event(e)=>{ if (e.kind == PointerEventKind.up) { root.save-layout(); } }
-          }
-       }
-       // 右分割拖动把手
-       Rectangle{
-          x:card-box.width * (100 - root.zone-right-pct) / 100 - 7px;y:0px;width:14px;height:parent.height;background:transparent;
-          Rectangle{x:6px;y:0px;width:2px;height:parent.height;background:Ink.accent.transparentize(0.55);}
-          Rectangle{x:5px;y:(parent.height - 34px)/2;width:4px;height:34px;border-radius:2px;background:Ink.accent;}
-          hr:=TouchArea{
-             mouse-cursor:ew-resize;
-             moved=>{
-                if (self.pressed) {
-                   root.zone-right-pct = max(0, min(40, min(70 - root.zone-left-pct, round((card-box.width - (parent.x + self.mouse-x)) / max(1px, card-box.width) * 100.0))));
-                }
-             }
-             pointer-event(e)=>{ if (e.kind == PointerEventKind.up) { root.save-layout(); } }
-          }
-       }
-    }
-    // 底部高度拖动把手
-    Rectangle{
-       x:0px;y:card-box.height - 4px;width:parent.width;height:18px;background:transparent;
-       Rectangle{x:(parent.width - 44px)/2;y:7px;width:44px;height:4px;border-radius:2px;background:hh.has-hover?Ink.accent:Ink.accent.transparentize(0.55);}
-       hh:=TouchArea{
-          mouse-cursor:ns-resize;
-          moved=>{
-             if (self.pressed) {
-                root.card-base-height = max(104, min(220, round((parent.y + self.mouse-y) / 1px)));
-             }
-          }
-          pointer-event(e)=>{ if (e.kind == PointerEventKind.up) { root.save-layout(); } }
-       }
-    }
- }
- Txt{
-    height:22px;font-size:12px;
-    color:((root.zone-left-pct>0 && root.zone-left-action=="detail") || (root.zone-mid-action=="detail") || (root.zone-right-pct>0 && root.zone-right-action=="detail")) ? Ink.dim : #c94a4a;
-    text:((root.zone-left-pct>0 && root.zone-left-action=="detail") || (root.zone-mid-action=="detail") || (root.zone-right-pct>0 && root.zone-right-action=="detail"))
-       ? ("左区 "+root.zone-left-pct+"%（"+root.zone-label(root.zone-left-action)+"） · 中区 "+(100 - root.zone-left-pct - root.zone-right-pct)+"%（"+root.zone-label(root.zone-mid-action)+"） · 右区 "+root.zone-right-pct+"%（"+root.zone-label(root.zone-right-action)+"） · 卡片高度 "+root.card-base-height+"px")
-       : "提醒：当前没有区域绑定「打开详情」，建议至少保留一个区域用于打开卡片详情。";
- }
- Txt{text:"不记录窗口标题的应用（空格分隔，如 WeChat.exe Slack.exe）";height:24px;}Field{height:44px;value<=>root.hidden-apps;hint:"留空则记录全部应用标题";}
- HorizontalLayout{height:38px;spacing:10px;
-    Btn{width:240px;active:root.include-old-review;label:root.include-old-review?"翻几条包含 14 天前旧项：开":"翻几条包含 14 天前旧项：关";hit=>{root.include-old-review=!root.include-old-review;root.persist();}}
+ // 居中轻量设置页
+ if root.settings:ScrollView{viewport-width:self.visible-width;HorizontalLayout{
     Rectangle{}
- }
- Txt{text:"外部 AI · 只读 MCP 授权范围（默认不开放全库）";font-size:16px;height:32px;}
- if root.scopes.length==0:Txt{text:"暂无授权范围。多选卡片后点「带走这几条」→「创建 MCP 授权」。";color:Ink.dim;font-size:13px;height:26px;}
- for sc in root.scopes:Rectangle{height:46px;background:Ink.panel;border-radius:10px;border-width:1px;border-color:Ink.line;
-    HorizontalLayout{padding-left:14px;padding-right:10px;spacing:10px;
-        Txt{text:sc.label+"   ·   "+sc.detail;font-size:13px;color:sc.active?Ink.fg:Ink.dim;}
-        if sc.active:Btn{width:64px;label:"撤销";hit=>{root.mcp-action("revoke",sc.id);}}
-    }
- }
- }
- Rectangle{}
- }}
- if !root.settings && !root.review:VerticalLayout{spacing:12px;
- if root.illustrated:Txt{height:42px;font-size:26px;font-weight:600;text:root.filter=="全部"?"最近收录":root.filter;}
- HorizontalLayout{height:42px;spacing:12px;
- search-field:=Field{value<=>root.query;hint:"试试：上周 手机拍的 报错码";
-    changed editing => { root.search-editing = self.editing; }
-    edit(v)=>{root.ignore-time=false;root.ignore-device=false;root.ignore-image=false;root.page=0;root.feed-y=0px;root.refresh()}}
- Btn{width:82px;label:"+ 记一句";hit=>{root.quick-action("new");}}
- Rectangle{width:112px;border-radius:10px;background:Ink.accent;
-   Txt{text:"翻几条   →";horizontal-alignment:center;color:Ink.light?#ffffff:Ink.bg;font-weight:600;}
-   TouchArea{mouse-cursor:pointer;clicked=>{root.begin-review();}}
- }
- if root.illustrated:Rectangle{width:306px;}
- }
- if root.time-chip!="" || root.device-chip!="" || root.image-chip:HorizontalLayout{height:32px;spacing:8px;
-     if root.time-chip!="":Btn{label:"时间: "+root.time-chip+"  ×";active:true;hit=>{root.ignore-time=true;root.page=0;root.refresh();}}
-     if root.device-chip!="":Btn{label:"来源: "+root.device-chip+"  ×";active:true;hit=>{root.ignore-device=true;root.page=0;root.refresh();}}
-     if root.image-chip:Btn{label:"仅看有图  ×";active:true;hit=>{root.ignore-image=true;root.page=0;root.refresh();}}
-     Rectangle{}
- }
- if !root.switching && root.rows.length==0:VerticalLayout{
-    Rectangle{}
-    Txt{text:root.query==""?"此刻清空，静待下一束光。":"没有匹配的记录";font-size:18px;horizontal-alignment:center;height:42px;}
-    if root.query=="":HorizontalLayout{height:38px;spacing:10px;
-        Rectangle{}
-        Btn{width:118px;active:true;label:"+ 随手记一句";hit=>{root.quick-action("new");}}
-        Btn{width:112px;label:"贴入剪贴板";hit=>{root.quick-action("paste");}}
-        Rectangle{}
-    }
-    Txt{text:"Alt + Q    静默收录          Alt + W    速记          Ctrl + V    贴入";color:Ink.dim;horizontal-alignment:center;height:30px;}
-    if root.time-chip!="" || root.device-chip!="" || root.image-chip || root.query!="" || root.filter!="全部":HorizontalLayout{height:36px;spacing:10px;
-        Rectangle{}
-        if root.time-chip!="":Btn{label:"去掉时间限制";hit=>{root.ignore-time=true;root.page=0;root.refresh();}}
-        if root.device-chip!="":Btn{label:"去掉来源限制";hit=>{root.ignore-device=true;root.page=0;root.refresh();}}
-        if root.image-chip:Btn{label:"去掉有图限制";hit=>{root.ignore-image=true;root.page=0;root.refresh();}}
-        if root.query!="" || root.filter!="全部":Btn{label:"查看全部记录";hit=>{root.query="";root.ignore-time=false;root.ignore-device=false;root.ignore-image=false;root.select-page("全部");}}
-        Rectangle{}
-    }
-    Rectangle{}
- }
- if root.list-undo-msg!="":Rectangle{height:38px;border-radius:10px;background:Ink.panel;border-width:1px;border-color:Ink.accent.transparentize(0.5);
-     HorizontalLayout{padding-left:14px;padding-right:8px;spacing:8px;
-         Txt{text:root.list-undo-msg;color:Ink.fg;font-size:13px;}
-         Btn{width:102px;active:true;label:"撤销  Ctrl+Z";hit=>{root.list-undo();}}
-         Btn{width:46px;label:"忽略";hit=>{root.list-undo-msg="";}}
-     }
- }
- if root.selected-count>0:HorizontalLayout{height:34px;spacing:8px;
-     Txt{width:92px;text:"已选 "+root.selected-count+" 条";color:Ink.accent;font-size:13px;}
-     Btn{width:116px;active:true;label:"带走这几条";hit=>{root.pack-open=true;root.pack-action("preview");}}
-     Btn{width:84px;label:"清空选择";hit=>{root.pack-action("clear");}}
-     Rectangle{}
- }
- if !root.switching && root.rows.length>0:ScrollView{viewport-y<=>root.feed-y;viewport-width:self.visible-width;VerticalLayout{spacing:12px;padding-right:12px;
- for row in root.rows:Rectangle{
-    height:(row.has?max(188px, root.card-base-height * 1px + 44px):root.card-base-height * 1px) + (row.comment!=""?38px:0px) + ((row.tags!=""||row.safe-url!="")?24px:0px);
-    border-radius:16px;
-    clip:true;
-    background:transparent;
-    // 底层滑动动作提示条（仿邮箱模式：右滑归档/恢复，左滑删除）。
-    if swipe.swiping:Rectangle{
-       width:parent.width;height:parent.height;border-radius:16px;
-       background:swipe.dx > 0px
-          ? (swipe.dx > 88px ? Ink.accent : Ink.accent.transparentize(0.45))
-          : (swipe.dx < -88px ? #c94a4a : #c94a4a88);
-       if swipe.dx > 0px:Txt{x:24px;width:160px;height:parent.height;text:row.archived?"恢复到待复盘":"归档留存";font-weight:600;color:Ink.light?#ffffff:Ink.bg;}
-       if swipe.dx < 0px:Txt{x:parent.width - 124px;width:100px;height:parent.height;text:"删除";font-weight:600;horizontal-alignment:right;color:#ffffff;}
-    }
-    swipe:=SwipeGestureHandler{
-       handle-swipe-left:true;
-       handle-swipe-right:true;
-       private property<length> dx: self.swiping ? clamp(self.current-position.x - self.pressed-position.x, -156px, 156px) : 0px;
-       swiped=>{
-          if (self.current-position.x - self.pressed-position.x > 88px) {
-             root.action(row.archived?"恢复":"归档", row.key, "", "");
-          } else if (self.current-position.x - self.pressed-position.x < -88px) {
-             root.action("删除", row.key, "", "");
-          }
+    VerticalLayout{max-width:740px;horizontal-stretch:1;padding-top:16px;padding-bottom:28px;spacing:14px;
+       HorizontalLayout{height:36px;
+          Txt{text:"设置";font-size:20px;font-weight:600;}
+          Txt{text:root.state;color:Ink.dim;font-size:12px;horizontal-alignment:right;}
+          Btn{width:84px;label:"返回  Esc";hit=>{root.settings=false;}}
        }
-       Rectangle{
-          x:swipe.dx;width:parent.width;height:parent.height;
-          background:Ink.panel;
-          border-radius:16px;
-          border-width:1px;
-          border-color:row.selected?Ink.accent:(mid-touch.has-hover||left-touch.has-hover||right-touch.has-hover)?Ink.accent.transparentize(0.55):Ink.line;
-          animate border-color { duration: 140ms; }
-          private property<length> left-w: parent.width * root.zone-left-pct / 100;
-          private property<length> right-w: parent.width * root.zone-right-pct / 100;
-          // 卡片内容层（铺满展示，仅由下方左/中/右透明热区控制交互）。
-          VerticalLayout{
-             padding-top:16px;padding-bottom:14px;padding-left:20px;padding-right:20px;spacing:8px;
-             if row.has && row.body=="":HorizontalLayout{
-                Rectangle{width:240px;height:120px;border-radius:10px;clip:true;background:Ink.bg;border-width:1px;border-color:Ink.line;
-                   Image{width:parent.width;height:parent.height;source:row.pic;image-fit:contain;}
-                }
-                Rectangle{}
-             }
-             if row.has && row.body!="":HorizontalLayout{spacing:14px;
-                Rectangle{width:148px;border-radius:10px;clip:true;background:Ink.bg;border-width:1px;border-color:Ink.line;
-                   Image{width:parent.width;height:parent.height;source:row.pic;image-fit:contain;}
-                }
-                Rectangle{clip:true;
-                   Text{x:0;y:0;width:parent.width;height:parent.height;text:row.body;wrap:word-wrap;overflow:clip;font-size:15px;vertical-alignment:top;color:Ink.fg;}
-                }
-             }
-             if !row.has:Rectangle{clip:true;
-                Text{x:0;y:0;width:parent.width;height:parent.height;text:row.body;wrap:word-wrap;overflow:clip;font-size:15px;vertical-alignment:top;color:Ink.fg;}
-             }
-             // 批注独立高亮展示，保存后在卡片上立刻清晰可见。
-             if row.comment!="":Rectangle{height:30px;border-radius:8px;background:Ink.accent.transparentize(0.90);
-                Rectangle{x:0px;y:5px;width:3px;height:20px;border-radius:1.5px;background:Ink.accent;}
-                HorizontalLayout{padding-left:11px;padding-right:10px;spacing:6px;
-                   Txt{text:"批注";color:Ink.accent;font-size:12px;font-weight:600;width:30px;}
-                   Txt{text:row.comment;color:Ink.fg;font-size:13px;}
-                }
-             }
-             if row.safe-url!="" || row.tags!="":HorizontalLayout{height:18px;spacing:10px;
-                if row.safe-url!="":Txt{text:row.safe-url;color:Ink.dim;font-size:12px;}
-                if row.tags!="":Txt{text:row.tags;color:Ink.accent;font-size:12px;font-weight:500;}
-                Rectangle{}
-             }
-             HorizontalLayout{height:18px;spacing:8px;
-                Txt{text:row.meta;color:Ink.dim;font-size:12px;}
-                if row.reason!="":Txt{text:row.reason;color:Ink.accent;font-size:12px;}
-                if row.no-ocr-hint:Txt{text:"图片未建文字索引";color:Ink.dim;font-size:12px;}
-                Rectangle{}
-             }
+       Txt{text:"外观主题（立即生效，仅保存在本机）";font-size:15px;height:26px;}
+       HorizontalLayout{height:46px;spacing:10px;
+          for item in [
+             {name:"晨纸海棠",base:#fcf8f4,tint:#b86470},
+             {name:"夜墨白梅",base:#101413,tint:#acccb3},
+             {name:"窗外树影",base:#f8f7f3,tint:#456037}
+          ]:Swatch{name:item.name;base:item.base;tint:item.tint;choose(n)=>{root.choose-theme(n);}}
+       }
+       HorizontalLayout{height:46px;spacing:10px;
+          for item in [
+             {name:"秋夜银杏",base:#101528,tint:#f1ba65},
+             {name:"纯净深色",base:#0f1115,tint:#c6e3ba},
+             {name:"纯净浅色",base:#f7f6f2,tint:#356345}
+          ]:Swatch{name:item.name;base:item.base;tint:item.tint;choose(n)=>{root.choose-theme(n);}}
+       }
+       HorizontalLayout{height:36px;spacing:10px;
+          Btn{width:256px;active:root.local-ocr;label:root.local-ocr?"本地图片离线识别（OCR）：开":"本地图片离线识别（OCR）：关";
+             hit=>{root.local-ocr=!root.local-ocr;root.toggle-ocr(root.local-ocr);}}
+          Txt{text:"Windows 内置离线引擎，不联网，关闭后零后台占用";color:Ink.dim;font-size:12px;}
+       }
+       Txt{text:"连接与备份";font-size:16px;height:30px;}
+       Txt{text:"服务器地址";height:22px;color:Ink.dim;font-size:13px;}Field{height:40px;value<=>root.url;hint:"http://127.0.0.1:8787";}
+       Txt{text:"Bearer Token";height:22px;color:Ink.dim;font-size:13px;}Field{height:40px;value<=>root.token;secret:true;}
+       Txt{text:"Markdown 自动备份目录";height:22px;color:Ink.dim;font-size:13px;}Field{height:40px;value<=>root.folder;hint:"本地或坚果云文件夹";}
+       Btn{height:40px;active:true;label:"保存并立即同步";hit=>{root.persist()}}
+       Btn{height:34px;active:root.advanced-settings;
+          label:root.advanced-settings?"▾ 收起高级设置":"▸ 展开高级设置（卡片区域规划 / 隐私 / 复盘 / MCP）";
+          hit=>{root.advanced-settings=!root.advanced-settings;}}
+       if root.advanced-settings:VerticalLayout{spacing:14px;
+          HorizontalLayout{height:34px;spacing:10px;
+             Txt{text:"列表卡片区域规划（拖动分割线调宽度/高度，点击区块切换动作）";font-size:15px;}
+             Btn{width:108px;label:"恢复默认规划";hit=>{
+                root.zone-left-pct=10; root.zone-right-pct=10;
+                root.zone-left-action="select"; root.zone-mid-action="detail"; root.zone-right-action="archive";
+                root.card-base-height=136; root.save-layout();
+             }}
           }
-          // 可自定义左区（默认占 10%，静息仅选中时显露细竖条，悬停呈现柔和色带与动作提示）
-          Rectangle{
-             visible:root.zone-left-pct > 0;
-             x:0px;y:0px;width:parent.left-w;height:parent.height;
-             background:left-touch.has-hover ? Ink.accent.transparentize(0.90) : transparent;
-             animate background { duration: 120ms; }
+          Rectangle{height:root.card-base-height * 1px + 18px;background:transparent;
+             card-box:=Rectangle{
+                x:0px;y:0px;width:parent.width;height:root.card-base-height * 1px;
+                border-radius:16px;background:Ink.panel;border-width:1px;border-color:Ink.line;clip:true;
+                if root.zone-left-pct > 0:Rectangle{
+                   x:0px;y:0px;width:parent.width * root.zone-left-pct / 100;height:parent.height;
+                   background:zl-touch.has-hover?Ink.accent.transparentize(0.76):Ink.accent.transparentize(0.86);
+                   zl-touch:=TouchArea{mouse-cursor:pointer;clicked=>{root.zone-left-action=root.next-zone-action(root.zone-left-action);root.save-layout();}}
+                   if parent.width >= 54px:VerticalLayout{
+                      Rectangle{}
+                      Txt{text:"左区";font-size:11px;color:Ink.dim;horizontal-alignment:center;height:16px;}
+                      Txt{text:root.zone-label(root.zone-left-action);font-size:13px;font-weight:600;color:Ink.accent;horizontal-alignment:center;height:20px;}
+                      Txt{text:root.zone-left-pct+"%";font-size:11px;color:Ink.dim;horizontal-alignment:center;height:16px;}
+                      Rectangle{}
+                   }
+                }
+                Rectangle{
+                   x:parent.width * root.zone-left-pct / 100;
+                   y:0px;
+                   width:parent.width * (100 - root.zone-left-pct - root.zone-right-pct) / 100;
+                   height:parent.height;
+                   background:zm-touch.has-hover?Ink.line:transparent;
+                   zm-touch:=TouchArea{mouse-cursor:pointer;clicked=>{root.zone-mid-action=root.next-zone-action(root.zone-mid-action);root.save-layout();}}
+                   VerticalLayout{
+                      Rectangle{}
+                      Txt{text:"中区 · "+root.zone-label(root.zone-mid-action);font-size:14px;font-weight:600;color:Ink.fg;horizontal-alignment:center;height:22px;}
+                      Txt{text:"占比 "+(100 - root.zone-left-pct - root.zone-right-pct)+"%   ·   点击切换动作";font-size:12px;color:Ink.dim;horizontal-alignment:center;height:18px;}
+                      Rectangle{}
+                   }
+                }
+                if root.zone-right-pct > 0:Rectangle{
+                   x:parent.width - parent.width * root.zone-right-pct / 100;
+                   y:0px;width:parent.width * root.zone-right-pct / 100;height:parent.height;
+                   background:zr-touch.has-hover?Ink.accent.transparentize(0.80):Ink.accent.transparentize(0.90);
+                   zr-touch:=TouchArea{mouse-cursor:pointer;clicked=>{root.zone-right-action=root.next-zone-action(root.zone-right-action);root.save-layout();}}
+                   if parent.width >= 54px:VerticalLayout{
+                      Rectangle{}
+                      Txt{text:"右区";font-size:11px;color:Ink.dim;horizontal-alignment:center;height:16px;}
+                      Txt{text:root.zone-label(root.zone-right-action);font-size:13px;font-weight:600;color:Ink.accent;horizontal-alignment:center;height:20px;}
+                      Txt{text:root.zone-right-pct+"%";font-size:11px;color:Ink.dim;horizontal-alignment:center;height:16px;}
+                      Rectangle{}
+                   }
+                }
+                Rectangle{
+                   x:card-box.width * root.zone-left-pct / 100 - 7px;y:0px;width:14px;height:parent.height;background:transparent;
+                   Rectangle{x:6px;y:0px;width:2px;height:parent.height;background:Ink.accent.transparentize(0.55);}
+                   Rectangle{x:5px;y:(parent.height - 34px)/2;width:4px;height:34px;border-radius:2px;background:Ink.accent;}
+                   hl:=TouchArea{
+                      mouse-cursor:ew-resize;
+                      moved=>{
+                         if (self.pressed) {
+                            root.zone-left-pct = max(0, min(40, min(70 - root.zone-right-pct, round((parent.x + self.mouse-x) / max(1px, card-box.width) * 100.0))));
+                         }
+                      }
+                      pointer-event(e)=>{ if (e.kind == PointerEventKind.up) { root.save-layout(); } }
+                   }
+                }
+                Rectangle{
+                   x:card-box.width * (100 - root.zone-right-pct) / 100 - 7px;y:0px;width:14px;height:parent.height;background:transparent;
+                   Rectangle{x:6px;y:0px;width:2px;height:parent.height;background:Ink.accent.transparentize(0.55);}
+                   Rectangle{x:5px;y:(parent.height - 34px)/2;width:4px;height:34px;border-radius:2px;background:Ink.accent;}
+                   hr:=TouchArea{
+                      mouse-cursor:ew-resize;
+                      moved=>{
+                         if (self.pressed) {
+                            root.zone-right-pct = max(0, min(40, min(70 - root.zone-left-pct, round((card-box.width - (parent.x + self.mouse-x)) / max(1px, card-box.width) * 100.0))));
+                         }
+                      }
+                      pointer-event(e)=>{ if (e.kind == PointerEventKind.up) { root.save-layout(); } }
+                   }
+                }
+             }
              Rectangle{
-                x:5px;y:14px;width:4px;height:parent.height - 28px;border-radius:2px;
-                background:row.selected ? Ink.accent : left-touch.has-hover ? Ink.accent.transparentize(0.55) : transparent;
-                animate background { duration: 120ms; }
+                x:0px;y:card-box.height - 4px;width:parent.width;height:18px;background:transparent;
+                Rectangle{x:(parent.width - 44px)/2;y:7px;width:44px;height:4px;border-radius:2px;background:hh.has-hover?Ink.accent:Ink.accent.transparentize(0.55);}
+                hh:=TouchArea{
+                   mouse-cursor:ns-resize;
+                   moved=>{
+                      if (self.pressed) {
+                         root.card-base-height = max(104, min(220, round((parent.y + self.mouse-y) / 1px)));
+                      }
+                   }
+                   pointer-event(e)=>{ if (e.kind == PointerEventKind.up) { root.save-layout(); } }
+                }
              }
-             if left-touch.has-hover && parent.width >= 44px && root.zone-left-action!="none":Txt{
-                text:root.zone-hover-label(root.zone-left-action, row);
-                color:Ink.accent;font-size:12px;font-weight:600;horizontal-alignment:center;
+          }
+          Txt{
+             height:22px;font-size:12px;
+             color:((root.zone-left-pct>0 && root.zone-left-action=="detail") || (root.zone-mid-action=="detail") || (root.zone-right-pct>0 && root.zone-right-action=="detail")) ? Ink.dim : #c94a4a;
+             text:((root.zone-left-pct>0 && root.zone-left-action=="detail") || (root.zone-mid-action=="detail") || (root.zone-right-pct>0 && root.zone-right-action=="detail"))
+                ? ("左区 "+root.zone-left-pct+"%（"+root.zone-label(root.zone-left-action)+"） · 中区 "+(100 - root.zone-left-pct - root.zone-right-pct)+"%（"+root.zone-label(root.zone-mid-action)+"） · 右区 "+root.zone-right-pct+"%（"+root.zone-label(root.zone-right-action)+"） · 卡片高度 "+root.card-base-height+"px")
+                : "提醒：当前没有区域绑定「打开详情」，建议至少保留一个区域用于打开卡片详情。";
+          }
+          Txt{text:"不记录窗口标题的应用（空格分隔，如 WeChat.exe Slack.exe）";height:22px;color:Ink.dim;font-size:13px;}Field{height:40px;value<=>root.hidden-apps;hint:"留空则记录全部应用标题";}
+          HorizontalLayout{height:36px;spacing:10px;
+             Btn{width:240px;active:root.include-old-review;label:root.include-old-review?"旧光包含 14 天前旧项：开":"旧光包含 14 天前旧项：关";hit=>{root.include-old-review=!root.include-old-review;root.persist();}}
+             Rectangle{}
+          }
+          Txt{text:"外部 AI · 只读 MCP 授权范围（默认不开放全库）";font-size:15px;height:28px;}
+          if root.scopes.length==0:Txt{text:"暂无授权范围。在列表多选卡片后点「带走这几条」→「创建 MCP 授权」。";color:Ink.dim;font-size:13px;height:24px;}
+          for sc in root.scopes:Rectangle{height:44px;background:Ink.panel;border-radius:10px;border-width:1px;border-color:Ink.line;
+             HorizontalLayout{padding-left:14px;padding-right:10px;spacing:10px;
+                Txt{text:sc.label+"   ·   "+sc.detail;font-size:13px;color:sc.active?Ink.fg:Ink.dim;}
+                if sc.active:Btn{width:64px;label:"撤销";hit=>{root.mcp-action("revoke",sc.id);}}
              }
-             left-touch:=TouchArea{mouse-cursor:root.zone-left-action=="none"?default:pointer;clicked=>{root.run-zone-action(root.zone-left-action, row);}}
-          }
-          // 可自定义中区
-          Rectangle{
-             x:parent.left-w;y:0px;width:parent.width - parent.left-w - parent.right-w;height:parent.height;
-             background:transparent;
-             mid-touch:=TouchArea{mouse-cursor:root.zone-mid-action=="none"?default:pointer;clicked=>{root.run-zone-action(root.zone-mid-action, row);}}
-          }
-          // 可自定义右区（默认占 10%，悬停呈现柔和色带与动作提示）
-          Rectangle{
-             visible:root.zone-right-pct > 0;
-             x:parent.width - parent.right-w;y:0px;width:parent.right-w;height:parent.height;
-             background:right-touch.has-hover ? Ink.accent.transparentize(0.90) : transparent;
-             animate background { duration: 120ms; }
-             if right-touch.has-hover && parent.width >= 44px && root.zone-right-action!="none":Txt{
-                text:root.zone-hover-label(root.zone-right-action, row);
-                color:Ink.accent;font-size:12px;font-weight:600;horizontal-alignment:center;
-             }
-             right-touch:=TouchArea{mouse-cursor:root.zone-right-action=="none"?default:pointer;clicked=>{root.run-zone-action(root.zone-right-action, row);}}
-          }
-          // 图片区域独立热区（位于分区热区之上），点击直接放大原图。
-          if row.has && row.body=="":Rectangle{x:20px;y:16px;width:240px;height:120px;background:transparent;
-             TouchArea{mouse-cursor:pointer;clicked=>{root.action("image",row.key,"","")}}
-          }
-          if row.has && row.body!="":Rectangle{x:20px;y:16px;width:148px;height:parent.height - 56px - (row.comment!=""?38px:0px) - ((row.tags!=""||row.safe-url!="")?24px:0px);background:transparent;
-             TouchArea{mouse-cursor:pointer;clicked=>{root.action("image",row.key,"","")}}
           }
        }
     }
- }
- Rectangle{}
+    Rectangle{}
  }}
- if root.page>0 || root.more:HorizontalLayout{height:34px;spacing:12px;
-    Rectangle{}
-    Btn{width:72px;visible:root.page>0;label:"上一页";hit=>{root.page=max(0,root.page - 1);root.feed-y=0px;root.refresh();}}
-    Txt{width:64px;text:"第 "+(root.page+1)+" 页";horizontal-alignment:center;color:Ink.dim;}
-    Btn{width:72px;visible:root.more;label:"下一页";hit=>{root.page+=1;root.feed-y=0px;root.refresh();}}
-    Rectangle{}
- }
- }
- }
- }
- // 复盘只展示有限快照，键盘焦点退出输入框后交回快捷键区域。
- Rectangle{visible:root.review;x:parent.width * 0.09;y:parent.height * 0.10;width:82%;height:83%;background:Ink.panel;border-radius:24px;
- VerticalLayout{padding:32px;spacing:16px;
- HorizontalLayout{height:36px;Txt{text:root.switching?"正在整理…":root.current-id!=""?root.current.meta:"就到这里";color:Ink.accent;}
- Btn{width:90px;label:"退出  Esc";hit=>{root.end-review();}}}
- if root.review && root.current.has:Rectangle{height:36%;Image{width:parent.width;height:parent.height;source:root.review-pic;image-fit:contain;}TouchArea{mouse-cursor:pointer;clicked=>{root.action("image",root.current-id,"","")}}}
- if !root.switching && root.current-id=="":VerticalLayout{spacing:12px;
-    Rectangle{}
-    Txt{text:"就到这里";font-size:24px;horizontal-alignment:center;height:36px;}
-    Txt{text:"没有需要立即处理的欠账。";color:Ink.dim;horizontal-alignment:center;height:28px;}
-    HorizontalLayout{height:38px;spacing:12px;
-        Rectangle{}
-        Btn{width:110px;active:true;label:"再翻几条";hit=>{root.switching=true;root.review-action("more","");}}
-        Btn{width:100px;label:"回到列表";hit=>{root.end-review();}}
-        if root.can-undo:Btn{width:110px;label:"撤销  Ctrl+Z";hit=>{root.review-action("undo","");}}
-        Rectangle{}
+ // 默认首页与旧光共用居中单卡舞台：安静、完整、大留白。
+ VerticalLayout{
+    visible: root.show-stage;
+    padding-top:26px;padding-bottom:28px;padding-left:36px;padding-right:36px;spacing:10px;
+    if root.mode=="stage" && root.list-undo-msg!="":HorizontalLayout{height:36px;
+       Rectangle{}
+       Rectangle{max-width:760px;horizontal-stretch:1;height:36px;border-radius:10px;background:Ink.panel;border-width:1px;border-color:Ink.accent.transparentize(0.5);
+          HorizontalLayout{padding-left:14px;padding-right:8px;spacing:8px;
+             Txt{text:root.list-undo-msg;color:Ink.fg;font-size:13px;}
+             Btn{width:96px;active:true;label:"撤销  Ctrl+Z";hit=>{root.list-undo();}}
+             Btn{width:46px;label:"忽略";hit=>{root.list-undo-msg="";}}
+          }
+       }
+       Rectangle{}
     }
-    Rectangle{}
+    HorizontalLayout{
+       Rectangle{}
+       Rectangle{
+          max-width:780px;
+          horizontal-stretch:1;
+          background:Ink.panel;
+          border-radius:24px;
+          border-width:1px;
+          border-color:Ink.line;
+          VerticalLayout{padding:32px;spacing:14px;
+             if root.switching:VerticalLayout{
+                Rectangle{}
+                Txt{text:"正在整理…";font-size:16px;color:Ink.dim;horizontal-alignment:center;height:40px;}
+                Rectangle{}
+             }
+             if !root.switching && root.current-id=="":VerticalLayout{spacing:14px;
+                Rectangle{}
+                Txt{text:root.mode=="review"?"就到这里":"此刻清空，静待下一束光。";font-size:24px;horizontal-alignment:center;height:38px;}
+                Txt{text:root.mode=="review"?"没有需要立即处理的欠账。":"Alt + Q 静默收录   ·   Alt + W 速记   ·   Ctrl + V 贴入";color:Ink.dim;horizontal-alignment:center;height:26px;}
+                HorizontalLayout{height:36px;spacing:10px;
+                   Rectangle{}
+                   if root.mode=="review":Btn{width:104px;active:true;label:"再翻几条";hit=>{root.switching=true;root.review-action("more","");}}
+                   if root.mode=="review":Btn{width:92px;label:"回到画册";hit=>{root.enter-stage();}}
+                   if root.mode=="review" && root.can-undo:Btn{width:104px;label:"撤销  Ctrl+Z";hit=>{root.review-action("undo","");}}
+                   if root.mode=="stage":Btn{width:116px;active:true;label:"+ 随手记一句";hit=>{root.quick-action("new");}}
+                   if root.mode=="stage":Btn{width:108px;label:"贴入剪贴板";hit=>{root.quick-action("paste");}}
+                   Rectangle{}
+                }
+                Rectangle{}
+             }
+             if !root.switching && root.current-id!="":HorizontalLayout{height:24px;spacing:10px;
+                Txt{text:root.current.meta;color:Ink.accent;font-size:12px;}
+                Txt{width:68px;text:(root.pos+1)+" / "+root.rows.length;color:Ink.dim;font-size:12px;horizontal-alignment:right;}
+             }
+             if !root.switching && root.current-id!="" && root.current.safe-url!="":HorizontalLayout{height:30px;spacing:10px;
+                Rectangle{background:Ink.bg;border-radius:8px;border-width:1px;border-color:Ink.line;
+                   HorizontalLayout{padding-left:10px;padding-right:10px;
+                      Txt{text:root.current.safe-url;color:Ink.dim;font-size:12px;}
+                   }
+                }
+                Btn{width:88px;active:true;label:"打开原网页";
+                   hover-changed(h)=>{root.stage-tip = h ? "使用系统默认浏览器打开原网页" : "";}
+                   hit=>{root.action("open_url",root.current-id,"","");}}
+             }
+             if !root.switching && root.current-id!="" && root.current.has:Rectangle{
+                height:root.current.body=="" ? 48% : 38%;
+                background:Ink.bg;border-radius:14px;border-width:1px;border-color:Ink.line;clip:true;
+                Image{width:parent.width;height:parent.height;source:root.review-pic;image-fit:contain;}
+                TouchArea{mouse-cursor:pointer;clicked=>{root.action("image",root.current-id,"","")}}
+             }
+             stage-scroll:=ScrollView{
+                visible:!root.switching && root.current-id!="";
+                viewport-y<=>root.stage-y;
+                viewport-width:self.visible-width;
+                VerticalLayout{padding-right:12px;padding-top:4px;
+                   stage-editor:=TextInput{
+                      text<=>root.stage-body;
+                      single-line:false;
+                      wrap:word-wrap;
+                      font-size:17px;
+                      color:Ink.fg;
+                      selection-background-color:Ink.accent.transparentize(0.72);
+                      selection-foreground-color:Ink.fg;
+                      min-height:80px;
+                      changed has-focus => { root.stage-editing-body = self.has-focus; }
+                      edited=>{root.stage-dirty=true;root.stage-save-state="修改中…";}
+                   }
+                }
+             }
+             stage-note-input:=Field{
+                visible:!root.switching && root.current-id!="";
+                height:38px;
+                value<=>root.stage-comment;
+                hint:"随手写一句想法，或直接打 #标签（自动保存）";
+                changed editing => { root.stage-editing-comment = self.editing; }
+                edit(v)=>{root.stage-dirty=true;root.stage-save-state="修改中…";}
+                enter=>{root.flush-stage();keys.focus();}
+             }
+             if !root.switching && root.current-id!="":HorizontalLayout{height:34px;spacing:6px;
+                Btn{width:76px;label:"← 上一条";
+                   hover-changed(h)=>{root.stage-tip = h ? "切换到上一条（键盘 ←）" : "";}
+                   hit=>{root.flush-stage();root.pos=max(0,root.pos - 1);keys.focus();}}
+                Btn{width:76px;label:"下一条 →";
+                   hover-changed(h)=>{root.stage-tip = h ? "切换到下一条（键盘 →）" : "";}
+                   hit=>{root.flush-stage();root.pos=min(root.rows.length - 1,root.pos+1);keys.focus();}}
+                Rectangle{}
+                if root.mode=="stage" && root.stage-has-nearby:Btn{width:70px;label:"看看当时";
+                   hover-changed(h)=>{root.stage-tip = h ? "查看前后 20 分钟内同设备收录" : "";}
+                   hit=>{root.flush-stage();root.action("nearby",root.current-id,"","");}}
+                if root.mode=="stage":Btn{width:78px;active:root.current.local-only;label:root.current.local-only?"断开同步":"支持同步";
+                   hover-changed(h)=>{root.stage-tip = h ? (root.current.local-only?"已断开同步：仅留本机（点击恢复支持同步）":"支持同步：随设置同步备份（点击断开同步）") : "";}
+                   hit=>{root.flush-stage();root.action("local_only",root.current-id,"","");}}
+                if root.mode=="stage" && root.current.has:Btn{width:72px;label:"复制图片";
+                   hover-changed(h)=>{root.stage-tip = h ? "将原图重新复制到剪贴板" : "";}
+                   hit=>{root.action("复制",root.current-id,"","");}}
+                if root.mode=="stage":Btn{width:78px;label:root.current.archived?"恢复待复盘":"归档留存";
+                   hover-changed(h)=>{root.stage-tip = h ? (root.current.archived?"放回「待复盘」":"移出「待复盘」留存") : "";}
+                   hit=>{root.flush-stage();root.action(root.current.archived?"恢复":"归档",root.current-id,"","");}}
+                if root.mode=="stage":Btn{width:52px;label:"移除";
+                   hover-changed(h)=>{root.stage-tip = h ? "移除此卡片（可点顶部撤销或 Ctrl+Z）" : "";}
+                   hit=>{root.flush-stage();root.action("删除",root.current-id,"","");}}
+                if root.mode=="review":Btn{width:102px;label:"Space  再见";
+                   hover-changed(h)=>{root.stage-tip = h ? "7 天后再回来见它" : "";}
+                   hit=>{root.flush-stage();root.review-action("snooze",root.current-id);keys.focus();}}
+                if root.mode=="review":Btn{width:76px;label:"E  留存";
+                   hover-changed(h)=>{root.stage-tip = h ? "归档留存，随时可搜回" : "";}
+                   hit=>{root.flush-stage();root.review-action("archive",root.current-id);keys.focus();}}
+                if root.mode=="review":Btn{width:76px;label:"D  移除";
+                   hover-changed(h)=>{root.stage-tip = h ? "软删除（可按 Ctrl+Z 撤销）" : "";}
+                   hit=>{root.flush-stage();root.review-action("delete",root.current-id);keys.focus();}}
+                if root.mode=="review" && root.can-undo:Btn{width:96px;label:"Ctrl+Z 撤销";
+                   hit=>{root.review-action("undo","");keys.focus();}}
+             }
+             if !root.switching && root.current-id!="":Txt{
+                height:18px;font-size:12px;color:root.stage-tip!=""?Ink.accent:Ink.dim;
+                text:root.stage-tip!=""?root.stage-tip:(root.stage-save-state+" · ←/→ 翻页 · Markdown 正文可直接选中或编辑");
+             }
+          }
+       }
+       Rectangle{}
+    }
  }
- detail:=ScrollView{visible:root.switching || root.current-id!="";viewport-width:self.visible-width;VerticalLayout{padding-right:14px;Txt{text:root.switching?"":root.current.body;wrap:word-wrap;font-size:22px;overflow:clip;}}}
- thought:=Field{visible:root.current-id!="";height:46px;value:root.current.comment;hint:"N    写下此刻的思考，回车保存";enter=>{if(root.current-id!=""){root.action("save",root.current-id,self.value,root.current.tags);}keys.focus();}}
- if root.current-id!="":HorizontalLayout{height:36px;spacing:8px;
-    Btn{width:84px;label:"← 上一条";hit=>{root.pos=max(0,root.pos - 1);keys.focus();}}
-    Txt{width:64px;text:(root.pos+1)+" / "+root.rows.length;horizontal-alignment:center;color:Ink.dim;}
-    Btn{width:84px;label:"下一条 →";hit=>{root.pos=min(root.rows.length - 1,root.pos+1);keys.focus();}}
-    Rectangle{}
-    Btn{width:110px;label:"Space  再见";hit=>{root.review-action("snooze",root.current-id);keys.focus();}}
-    Btn{width:82px;label:"E  留存";hit=>{root.review-action("archive",root.current-id);keys.focus();}}
-    Btn{width:82px;label:"D  移除";hit=>{root.review-action("delete",root.current-id);keys.focus();}}
-    if root.can-undo:Btn{width:104px;label:"Ctrl+Z 撤销";hit=>{root.review-action("undo","");keys.focus();}}
+ // 轻量列表 / 搜索视图（无侧栏，单行极简筛选条）
+ if root.show-list:VerticalLayout{
+    padding-left:28px;padding-right:28px;padding-top:10px;padding-bottom:14px;spacing:10px;
+    if root.query=="":HorizontalLayout{height:32px;spacing:6px;
+       for item in ["全部","待复盘","已归档"]:Btn{width:74px;label:item=="全部"?"最近收录":item;active:root.filter==item;hit=>{root.select-page(item)}}
+       Rectangle{width:4px;}
+       Btn{width:116px;active:root.is-source-filter(root.filter);
+          label:root.is-source-filter(root.filter)?"来源: "+root.filter:"来源: 全部";
+          hit=>{root.select-page(root.next-source-filter(root.filter));}}
+       if root.labels.length > 0:ScrollView{horizontal-scrollbar-policy:always-off;vertical-scrollbar-policy:always-off;
+          HorizontalLayout{spacing:6px;
+             for t in root.labels:Btn{label:"#"+t;active:root.filter=="#"+t;hit=>{root.select-page("#"+t)}}
+          }
+       }
+       Rectangle{}
+    }
+    if root.time-chip!="" || root.device-chip!="" || root.image-chip:HorizontalLayout{height:30px;spacing:8px;
+       if root.time-chip!="":Btn{label:"时间: "+root.time-chip+"  ×";active:true;hit=>{root.ignore-time=true;root.page=0;root.refresh();}}
+       if root.device-chip!="":Btn{label:"来源: "+root.device-chip+"  ×";active:true;hit=>{root.ignore-device=true;root.page=0;root.refresh();}}
+       if root.image-chip:Btn{label:"仅看有图  ×";active:true;hit=>{root.ignore-image=true;root.page=0;root.refresh();}}
+       Rectangle{}
+    }
+    if !root.switching && root.rows.length==0:VerticalLayout{
+       Rectangle{}
+       Txt{text:root.query==""?"此刻清空，静待下一束光。":"没有匹配的记录";font-size:18px;horizontal-alignment:center;height:40px;}
+       if root.query=="":HorizontalLayout{height:36px;spacing:10px;
+          Rectangle{}
+          Btn{width:116px;active:true;label:"+ 随手记一句";hit=>{root.quick-action("new");}}
+          Btn{width:108px;label:"贴入剪贴板";hit=>{root.quick-action("paste");}}
+          Rectangle{}
+       }
+       if root.time-chip!="" || root.device-chip!="" || root.image-chip || root.query!="" || root.filter!="全部":HorizontalLayout{height:34px;spacing:10px;
+          Rectangle{}
+          if root.time-chip!="":Btn{label:"去掉时间限制";hit=>{root.ignore-time=true;root.page=0;root.refresh();}}
+          if root.device-chip!="":Btn{label:"去掉来源限制";hit=>{root.ignore-device=true;root.page=0;root.refresh();}}
+          if root.image-chip:Btn{label:"去掉有图限制";hit=>{root.ignore-image=true;root.page=0;root.refresh();}}
+          if root.query!="" || root.filter!="全部":Btn{label:"查看全部记录";hit=>{root.query="";root.ignore-time=false;root.ignore-device=false;root.ignore-image=false;root.select-page("全部");}}
+          Rectangle{}
+       }
+       Rectangle{}
+    }
+    if root.list-undo-msg!="":Rectangle{height:36px;border-radius:10px;background:Ink.panel;border-width:1px;border-color:Ink.accent.transparentize(0.5);
+       HorizontalLayout{padding-left:14px;padding-right:8px;spacing:8px;
+          Txt{text:root.list-undo-msg;color:Ink.fg;font-size:13px;}
+          Btn{width:98px;active:true;label:"撤销  Ctrl+Z";hit=>{root.list-undo();}}
+          Btn{width:46px;label:"忽略";hit=>{root.list-undo-msg="";}}
+       }
+    }
+    if root.selected-count>0:HorizontalLayout{height:32px;spacing:8px;
+       Txt{width:92px;text:"已选 "+root.selected-count+" 条";color:Ink.accent;font-size:13px;}
+       Btn{width:112px;active:true;label:"带走这几条";hit=>{root.pack-open=true;root.pack-action("preview");}}
+       Btn{width:80px;label:"清空选择";hit=>{root.pack-action("clear");}}
+       Rectangle{}
+    }
+    if !root.switching && root.rows.length>0:ScrollView{viewport-y<=>root.feed-y;viewport-width:self.visible-width;VerticalLayout{spacing:12px;padding-right:10px;
+       for row in root.rows:Rectangle{
+          height:(row.has?max(188px, root.card-base-height * 1px + 44px):root.card-base-height * 1px) + (row.comment!=""?38px:0px) + ((row.tags!=""||row.safe-url!="")?24px:0px);
+          border-radius:16px;
+          clip:true;
+          background:transparent;
+          if swipe.swiping:Rectangle{
+             width:parent.width;height:parent.height;border-radius:16px;
+             background:swipe.dx > 0px
+                ? (swipe.dx > 88px ? Ink.accent : Ink.accent.transparentize(0.45))
+                : (swipe.dx < -88px ? #c94a4a : #c94a4a88);
+             if swipe.dx > 0px:Txt{x:24px;width:160px;height:parent.height;text:row.archived?"恢复到待复盘":"归档留存";font-weight:600;color:Ink.light?#ffffff:Ink.bg;}
+             if swipe.dx < 0px:Txt{x:parent.width - 124px;width:100px;height:parent.height;text:"删除";font-weight:600;horizontal-alignment:right;color:#ffffff;}
+          }
+          swipe:=SwipeGestureHandler{
+             handle-swipe-left:true;
+             handle-swipe-right:true;
+             private property<length> dx: self.swiping ? clamp(self.current-position.x - self.pressed-position.x, -156px, 156px) : 0px;
+             swiped=>{
+                if (self.current-position.x - self.pressed-position.x > 88px) {
+                   root.action(row.archived?"恢复":"归档", row.key, "", "");
+                } else if (self.current-position.x - self.pressed-position.x < -88px) {
+                   root.action("删除", row.key, "", "");
+                }
+             }
+             Rectangle{
+                x:swipe.dx;width:parent.width;height:parent.height;
+                background:Ink.panel;
+                border-radius:16px;
+                border-width:1px;
+                border-color:row.selected?Ink.accent:(mid-touch.has-hover||left-touch.has-hover||right-touch.has-hover)?Ink.accent.transparentize(0.55):Ink.line;
+                animate border-color { duration: 140ms; }
+                private property<length> left-w: parent.width * root.zone-left-pct / 100;
+                private property<length> right-w: parent.width * root.zone-right-pct / 100;
+                VerticalLayout{
+                   padding-top:16px;padding-bottom:14px;padding-left:20px;padding-right:20px;spacing:8px;
+                   if row.has && row.body=="":HorizontalLayout{
+                      Rectangle{width:240px;height:120px;border-radius:10px;clip:true;background:Ink.bg;border-width:1px;border-color:Ink.line;
+                         Image{width:parent.width;height:parent.height;source:row.pic;image-fit:contain;}
+                      }
+                      Rectangle{}
+                   }
+                   if row.has && row.body!="":HorizontalLayout{spacing:14px;
+                      Rectangle{width:148px;border-radius:10px;clip:true;background:Ink.bg;border-width:1px;border-color:Ink.line;
+                         Image{width:parent.width;height:parent.height;source:row.pic;image-fit:contain;}
+                      }
+                      Rectangle{clip:true;
+                         Text{x:0;y:0;width:parent.width;height:parent.height;text:row.body;wrap:word-wrap;overflow:clip;font-size:15px;vertical-alignment:top;color:Ink.fg;}
+                      }
+                   }
+                   if !row.has:Rectangle{clip:true;
+                      Text{x:0;y:0;width:parent.width;height:parent.height;text:row.body;wrap:word-wrap;overflow:clip;font-size:15px;vertical-alignment:top;color:Ink.fg;}
+                   }
+                   if row.comment!="":Rectangle{height:30px;border-radius:8px;background:Ink.accent.transparentize(0.90);
+                      Rectangle{x:0px;y:5px;width:3px;height:20px;border-radius:1.5px;background:Ink.accent;}
+                      HorizontalLayout{padding-left:11px;padding-right:10px;spacing:6px;
+                         Txt{text:"批注";color:Ink.accent;font-size:12px;font-weight:600;width:30px;}
+                         Txt{text:row.comment;color:Ink.fg;font-size:13px;}
+                      }
+                   }
+                   if row.safe-url!="" || row.tags!="":HorizontalLayout{height:18px;spacing:10px;
+                      if row.safe-url!="":Txt{text:row.safe-url;color:Ink.dim;font-size:12px;}
+                      if row.tags!="":Txt{text:row.tags;color:Ink.accent;font-size:12px;font-weight:500;}
+                      Rectangle{}
+                   }
+                   HorizontalLayout{height:18px;spacing:8px;
+                      Txt{text:row.meta;color:Ink.dim;font-size:12px;}
+                      if row.reason!="":Txt{text:row.reason;color:Ink.accent;font-size:12px;}
+                      if row.no-ocr-hint:Txt{text:"图片未建文字索引";color:Ink.dim;font-size:12px;}
+                      Rectangle{}
+                   }
+                }
+                Rectangle{
+                   visible:root.zone-left-pct > 0;
+                   x:0px;y:0px;width:parent.left-w;height:parent.height;
+                   background:left-touch.has-hover ? Ink.accent.transparentize(0.90) : transparent;
+                   animate background { duration: 120ms; }
+                   Rectangle{
+                      x:5px;y:14px;width:4px;height:parent.height - 28px;border-radius:2px;
+                      background:row.selected ? Ink.accent : left-touch.has-hover ? Ink.accent.transparentize(0.55) : transparent;
+                      animate background { duration: 120ms; }
+                   }
+                   if left-touch.has-hover && parent.width >= 44px && root.zone-left-action!="none":Txt{
+                      text:root.zone-hover-label(root.zone-left-action, row);
+                      color:Ink.accent;font-size:12px;font-weight:600;horizontal-alignment:center;
+                   }
+                   left-touch:=TouchArea{mouse-cursor:root.zone-left-action=="none"?default:pointer;clicked=>{root.run-zone-action(root.zone-left-action, row);}}
+                }
+                Rectangle{
+                   x:parent.left-w;y:0px;width:parent.width - parent.left-w - parent.right-w;height:parent.height;
+                   background:transparent;
+                   mid-touch:=TouchArea{mouse-cursor:root.zone-mid-action=="none"?default:pointer;clicked=>{root.run-zone-action(root.zone-mid-action, row);}}
+                }
+                Rectangle{
+                   visible:root.zone-right-pct > 0;
+                   x:parent.width - parent.right-w;y:0px;width:parent.right-w;height:parent.height;
+                   background:right-touch.has-hover ? Ink.accent.transparentize(0.90) : transparent;
+                   animate background { duration: 120ms; }
+                   if right-touch.has-hover && parent.width >= 44px && root.zone-right-action!="none":Txt{
+                      text:root.zone-hover-label(root.zone-right-action, row);
+                      color:Ink.accent;font-size:12px;font-weight:600;horizontal-alignment:center;
+                   }
+                   right-touch:=TouchArea{mouse-cursor:root.zone-right-action=="none"?default:pointer;clicked=>{root.run-zone-action(root.zone-right-action, row);}}
+                }
+                if row.has && row.body=="":Rectangle{x:20px;y:16px;width:240px;height:120px;background:transparent;
+                   TouchArea{mouse-cursor:pointer;clicked=>{root.action("image",row.key,"","")}}
+                }
+                if row.has && row.body!="":Rectangle{x:20px;y:16px;width:148px;height:parent.height - 56px - (row.comment!=""?38px:0px) - ((row.tags!=""||row.safe-url!="")?24px:0px);background:transparent;
+                   TouchArea{mouse-cursor:pointer;clicked=>{root.action("image",row.key,"","")}}
+                }
+             }
+          }
+       }
+       Rectangle{}
+    }}
+    if root.page>0 || root.more:HorizontalLayout{height:32px;spacing:12px;
+       Rectangle{}
+       Btn{width:72px;visible:root.page>0;label:"上一页";hit=>{root.page=max(0,root.page - 1);root.feed-y=0px;root.refresh();}}
+       Txt{width:64px;text:"第 "+(root.page+1)+" 页";horizontal-alignment:center;color:Ink.dim;font-size:12px;}
+       Btn{width:72px;visible:root.more;label:"下一页";hit=>{root.page+=1;root.feed-y=0px;root.refresh();}}
+       Rectangle{}
+    }
  }
- }}
- // 卡片详情弹层：正文可直接选中复制或编辑，微操精简并附悬停说明。
+ }
+ // 列表卡片详情弹层：正文以 Markdown 直接展示并自动保存。
  if root.detail-open:Rectangle{
     background:#07090bb0;
     TouchArea{clicked=>{root.close-detail();}}
-    Rectangle{width:78%;height:84%;background:Ink.panel;border-radius:20px;border-width:1px;border-color:Ink.line;
+    Rectangle{width:76%;height:82%;background:Ink.panel;border-radius:22px;border-width:1px;border-color:Ink.line;
         TouchArea{}
         VerticalLayout{padding:26px;spacing:12px;
-            HorizontalLayout{height:34px;spacing:10px;
-                Txt{text:root.detail-row.meta;color:Ink.accent;font-size:13px;}
-                Btn{width:92px;label:"关闭  Esc";hit=>{root.close-detail();}}
+            HorizontalLayout{height:32px;spacing:10px;
+                Txt{text:root.detail-row.meta;color:Ink.accent;font-size:12px;}
+                Btn{width:88px;label:"关闭  Esc";hit=>{root.close-detail();}}
             }
-            if root.detail-row.safe-url!="":HorizontalLayout{height:34px;spacing:10px;
-                Rectangle{background:Ink.bg;border-radius:9px;border-width:1px;border-color:Ink.line;
-                    HorizontalLayout{padding-left:12px;padding-right:12px;
-                        Txt{text:root.detail-row.safe-url;color:Ink.dim;font-size:13px;}
+            if root.detail-row.safe-url!="":HorizontalLayout{height:32px;spacing:10px;
+                Rectangle{background:Ink.bg;border-radius:8px;border-width:1px;border-color:Ink.line;
+                    HorizontalLayout{padding-left:10px;padding-right:10px;
+                        Txt{text:root.detail-row.safe-url;color:Ink.dim;font-size:12px;}
                     }
                 }
-                Btn{width:96px;active:true;label:"打开原网页";
-                    hover-changed(h)=>{root.detail-tip = h ? "打开原网页：使用系统默认浏览器打开该链接" : "";}
+                Btn{width:92px;active:true;label:"打开原网页";
+                    hover-changed(h)=>{root.detail-tip = h ? "使用系统默认浏览器打开该链接" : "";}
                     hit=>{root.action("open_url",root.detail-row.key,"","");}}
             }
-            if root.detail-row.has:Rectangle{height:30%;background:Ink.bg;border-radius:12px;border-width:1px;border-color:Ink.line;clip:true;
+            if root.detail-row.has:Rectangle{height:32%;background:Ink.bg;border-radius:12px;border-width:1px;border-color:Ink.line;clip:true;
                 Image{width:parent.width;height:parent.height;source:root.detail-pic;image-fit:contain;}
                 TouchArea{mouse-cursor:pointer;clicked=>{root.action("image",root.detail-row.key,"","");}}
             }
@@ -765,26 +935,26 @@ export component Main inherits Window{
             Field{height:38px;value<=>root.detail-comment;hint:"随手写一句想法，或直接打 #标签（自动保存）";
                 edit(v)=>{root.detail-dirty=true;root.detail-save-state="修改中…";}
                 enter=>{root.flush-detail();}}
-            HorizontalLayout{height:34px;spacing:6px;
+            HorizontalLayout{height:32px;spacing:6px;
                 Btn{width:86px;active:root.detail-row.selected;label:root.detail-row.selected?"已选入资料":"选入资料";
-                    hover-changed(h)=>{root.detail-tip = h ? (root.detail-row.selected?"已选入资料：点击移出选择，也可在卡片左区点击切换":"选入资料：多选后点击顶部「带走这几条」可打包或创建只读 MCP 授权") : "";}
+                    hover-changed(h)=>{root.detail-tip = h ? (root.detail-row.selected?"点击移出选择，也可在卡片左区点击切换":"多选后可在列表顶部「带走这几条」打包或创建只读 MCP") : "";}
                     hit=>{root.action("select",root.detail-row.key,"","");}}
                 if root.detail-has-nearby:Btn{width:72px;label:"看看当时";
-                    hover-changed(h)=>{root.detail-tip = h ? "看看当时：查看收录前后 20 分钟内同设备保存的其他记录" : "";}
+                    hover-changed(h)=>{root.detail-tip = h ? "查看收录前后 20 分钟内同设备保存的其他记录" : "";}
                     hit=>{root.flush-detail();root.action("nearby",root.detail-row.key,"","");}}
                 Btn{width:82px;active:root.detail-row.local-only;label:root.detail-row.local-only?"断开同步":"支持同步";
-                    hover-changed(h)=>{root.detail-tip = h ? (root.detail-row.local-only?"当前已断开同步：仅留在本机，不同步、不备份、不外发（点击恢复支持同步）":"当前支持同步：随设置同步备份（点击改为断开同步，仅留本机）") : "";}
+                    hover-changed(h)=>{root.detail-tip = h ? (root.detail-row.local-only?"已断开同步：仅留本机（点击恢复支持同步）":"支持同步：随设置同步备份（点击断开同步）") : "";}
                     hit=>{root.action("local_only",root.detail-row.key,"","");}}
                 Rectangle{}
-                if root.detail-row.has:Btn{width:76px;label:"复制图片";
-                    hover-changed(h)=>{root.detail-tip = h ? "复制图片：将原图重新复制到系统剪贴板" : "";}
+                if root.detail-row.has:Btn{width:74px;label:"复制图片";
+                    hover-changed(h)=>{root.detail-tip = h ? "将原图重新复制到系统剪贴板" : "";}
                     hit=>{root.action("复制",root.detail-row.key,"","");}}
                 Btn{width:86px;label:root.detail-row.archived?"恢复待复盘":"归档留存";
-                    hover-changed(h)=>{root.detail-tip = h ? (root.detail-row.archived?"恢复待复盘：放回「待复盘」列表":"归档留存：移出「待复盘」并留存，随时可在「已归档」找回") : "";}
+                    hover-changed(h)=>{root.detail-tip = h ? (root.detail-row.archived?"放回「待复盘」列表":"移出「待复盘」留存，随时可在「已归档」找回") : "";}
                     hit=>{root.action(root.detail-row.archived?"恢复":"归档",root.detail-row.key,"","");}}
             }
-            Txt{height:20px;font-size:12px;color:root.detail-tip!=""?Ink.accent:Ink.dim;
-                text:root.detail-tip!=""?root.detail-tip:root.detail-save-state+" · 正文以 Markdown 直接展示，随时可选中复制或编辑";}
+            Txt{height:18px;font-size:12px;color:root.detail-tip!=""?Ink.accent:Ink.dim;
+                text:root.detail-tip!=""?root.detail-tip:root.detail-save-state+" · Markdown 正文可直接选中复制或编辑";}
         }
     }
  }

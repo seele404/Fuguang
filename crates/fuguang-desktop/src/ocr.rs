@@ -167,7 +167,7 @@ fn process_one(
     }
     let _ = wake.try_send(());
     on_main(|u| {
-        if !u.get_review() {
+        if u.get_mode() != "review" || !u.get_query().is_empty() {
             u.invoke_refresh();
         }
     });
