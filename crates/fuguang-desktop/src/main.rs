@@ -503,6 +503,14 @@ fn worker(
                         notify("已复制");
                         return Ok(());
                     }
+                    if a == "open_url" {
+                        let n = db.get(&k)?;
+                        match n.source_url.as_deref() {
+                            Some(url) => native::open_url(url)?,
+                            None => notify("该记录没有网页链接"),
+                        }
+                        return Ok(());
+                    }
                     let _guard = WRITE.lock().unwrap();
                     if a == "clear_title" {
                         db.clear_source_title(&k)?;
@@ -528,13 +536,37 @@ fn worker(
                             _ => return Ok(()),
                         }
                         db.save(n, true, false)?;
+                        if a == "save" {
+                            notify("已保存");
+                        }
                     }
-                    if a == "save" {
+                    if !matches!(a.as_str(), "d" | "删除") {
                         if let Ok(updated) = db.get(&k) {
-                            REVIEW_VERSIONS
-                                .lock()
-                                .unwrap()
-                                .insert(updated.id, updated.updated_at);
+                            if a == "save" {
+                                REVIEW_VERSIONS
+                                    .lock()
+                                    .unwrap()
+                                    .insert(updated.id.clone(), updated.updated_at);
+                            }
+                            let key_cmp = updated.id.clone();
+                            let sync_fields = a == "save";
+                            on_main(move |u| {
+                                if u.get_detail_open()
+                                    && u.get_detail_row().key == key_cmp.as_str()
+                                {
+                                    let row = library::row_from_note(
+                                        updated,
+                                        None,
+                                        String::new(),
+                                        false,
+                                    );
+                                    if sync_fields {
+                                        u.set_detail_comment(row.comment.clone());
+                                        u.set_detail_tags(row.tags.clone());
+                                    }
+                                    u.set_detail_row(row);
+                                }
+                            });
                         }
                     }
                 }
@@ -642,6 +674,8 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
     main.on_action(move |a, k, c, t| {
         if a == "image" {
             let _ = r.send(Read::Full(k.into()));
+        } else if a == "detail" {
+            let _ = r.send(Read::Detail(k.into()));
         } else if a == "nearby" {
             let _ = r.send(Read::Nearby(k.into()));
         } else if a == "select" {
@@ -658,6 +692,11 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
             };
             if let Some(u) = w.upgrade() {
                 u.set_selected_count(count as i32);
+                if u.get_detail_open() && u.get_detail_row().key == id.as_str() {
+                    let mut dr = u.get_detail_row();
+                    dr.selected = now_selected;
+                    u.set_detail_row(dr);
+                }
                 let model = u.get_rows();
                 for i in 0..model.row_count() {
                     if let Some(mut row) = model.row_data(i) {

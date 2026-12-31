@@ -139,6 +139,13 @@ impl Query {
                     row_from_note(hit.note, p, reason, no_ocr_hint)
                 })
                 .collect::<Vec<_>>();
+            // 列表刷新时同步更新当前打开详情弹层的元数据与状态。
+            if u.get_detail_open() {
+                let open_key = u.get_detail_row().key;
+                if let Some(updated) = rows.iter().find(|r| r.key == open_key) {
+                    u.set_detail_row(updated.clone());
+                }
+            }
             u.set_rows(ModelRc::new(VecModel::from(rows)));
             u.set_more(more);
             u.set_labels(ModelRc::new(VecModel::from(
@@ -156,6 +163,7 @@ impl Query {
 pub fn row_from_note(n: Note, p: Option<Pixels>, reason: String, no_ocr_hint: bool) -> Row {
     let has_title = !n.source_title.is_empty();
     let selected = SELECTED_IDS.lock().unwrap().contains(&n.id);
+    let safe_url = n.safe_display_url().unwrap_or_default();
     let meta = format_meta(&n);
     Row {
         key: n.id.into(),
@@ -177,10 +185,11 @@ pub fn row_from_note(n: Note, p: Option<Pixels>, reason: String, no_ocr_hint: bo
         reason: reason.into(),
         no_ocr_hint,
         selected,
+        safe_url: safe_url.into(),
     }
 }
 
-/// 诚实展示来源：剪贴板回退不把前台应用伪装为内容作者。
+/// 诚实展示来源：剪贴板回退不把前台应用伪装为内容作者，网页卡片不重复展示标题。
 pub fn format_meta(n: &Note) -> String {
     let base_device = match n.source_device.as_str() {
         "mobile_camera" => "手机拍照",
@@ -190,6 +199,20 @@ pub fn format_meta(n: &Note) -> String {
         _ => "桌面软件",
     };
     let source = match n.capture_method.as_str() {
+        "web_page" => {
+            if n.source_app.is_empty() {
+                "网页".into()
+            } else {
+                format!("网页 · {}", n.source_app)
+            }
+        }
+        "selection_image" => {
+            if n.source_app.is_empty() {
+                "图片".into()
+            } else {
+                format!("{} · 图片", n.source_app)
+            }
+        }
         "clipboard_image" => {
             if n.source_app.is_empty() {
                 "剪贴板图片".into()
@@ -208,7 +231,9 @@ pub fn format_meta(n: &Note) -> String {
         _ => base_device.into(),
     };
     let mut parts = vec![source];
-    if !n.source_title.is_empty() {
+    let duplicate_web_title =
+        n.capture_method == "web_page" && n.source_title.trim() == n.content.trim();
+    if !n.source_title.is_empty() && !duplicate_web_title {
         parts.push(n.source_title.clone());
     }
     if n.local_only {
@@ -219,6 +244,7 @@ pub fn format_meta(n: &Note) -> String {
 
 pub enum Read {
     List(Query),
+    Detail(String),
     ReviewDeck {
         exclude_ids: Vec<String>,
         include_old: bool,
@@ -237,6 +263,21 @@ pub fn worker(root: PathBuf, rx: mpsc::Receiver<Read>) -> Result<()> {
         let res = (|| -> Result<()> {
             match request {
                 Read::List(q) => q.update(&db, &dir)?,
+                Read::Detail(key) => {
+                    let n = db.get(&key)?;
+                    let p = pixels(&dir, n.image_path.as_ref().or(n.thumb_path.as_ref()));
+                    on_main(move |u| {
+                        if !u.window().is_visible() {
+                            return;
+                        }
+                        let row = row_from_note(n, None, String::new(), false);
+                        u.set_detail_comment(row.comment.clone());
+                        u.set_detail_tags(row.tags.clone());
+                        u.set_detail_row(row);
+                        u.set_detail_pic(picture(p));
+                        u.set_detail_open(true);
+                    });
+                }
                 Read::ReviewDeck {
                     exclude_ids,
                     include_old,

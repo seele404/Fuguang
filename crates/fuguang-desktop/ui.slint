@@ -26,12 +26,49 @@ component Swatch inherits Rectangle {
  border-color:Ink.theme==root.name?Ink.accent:Ink.line;
  background:Ink.theme==root.name?Ink.accent.transparentize(0.86):pick.has-hover?Ink.line:Ink.panel;
  HorizontalLayout{padding-left:10px;padding-right:10px;spacing:10px;
-    Rectangle{width:28px;Rectangle{width:28px;height:20px;border-radius:6px;background:root.base;border-color:Ink.line;border-width:1px;
-       Rectangle{width:10px;height:10px;border-radius:5px;background:root.tint;}}}
+    Rectangle{width:28px;Rectangle{y:(parent.height - 20px)/2;width:28px;height:20px;border-radius:6px;background:root.base;border-color:Ink.line;border-width:1px;
+       Rectangle{x:9px;y:5px;width:10px;height:10px;border-radius:5px;background:root.tint;}}}
     Txt{text:root.name;color:Ink.theme==root.name?Ink.accent:Ink.fg;}
     Txt{width:32px;text:Ink.theme==root.name?"已选":"";font-size:12px;color:Ink.accent;}
  }
  pick:=TouchArea{mouse-cursor:pointer;clicked=>{root.choose(root.name)}}
+}
+// 统一几何窗口控制按钮：三者共用完全一致的 38x32 命中区与 10x10 视觉线框。
+component WinBtn inherits Rectangle {
+ in property<string> kind;
+ callback hit();
+ private property<bool> closing: root.kind=="close";
+ private property<color> icon-color: touch.has-hover ? (closing ? #c94a4a : Ink.fg) : Ink.dim;
+ width: 38px; height: 54px;
+ Rectangle {
+    y: (parent.height - 32px) / 2;
+    width: 38px; height: 32px;
+    border-radius: 8px;
+    background: touch.has-hover ? (closing ? #c94a4a24 : Ink.line) : transparent;
+    animate background { duration: 135ms; }
+    Rectangle {
+       x: 14px; y: 11px; width: 10px; height: 10px;
+       if root.kind=="min": Rectangle {
+          x: 0px; y: 4.5px; width: 10px; height: 1.4px;
+          border-radius: 0.7px; background: root.icon-color;
+       }
+       if root.kind=="max": Rectangle {
+          x: 0.5px; y: 0.5px; width: 9px; height: 9px;
+          border-radius: 1.5px; border-width: 1.3px;
+          border-color: root.icon-color; background: transparent;
+       }
+       if root.kind=="close": Path {
+          width: 10px; height: 10px;
+          viewbox-width: 10; viewbox-height: 10;
+          stroke: root.icon-color; stroke-width: 1.35px;
+          MoveTo { x: 1.2; y: 1.2; }
+          LineTo { x: 8.8; y: 8.8; }
+          MoveTo { x: 8.8; y: 1.2; }
+          LineTo { x: 1.2; y: 8.8; }
+       }
+    }
+ }
+ touch:=TouchArea{mouse-cursor:pointer;clicked=>{root.hit()}}
 }
 component Btn inherits Rectangle {
  in property<string> label;
@@ -57,16 +94,17 @@ component Field inherits Rectangle{
  input-type:root.secret ? password : text;
  edited=>{root.edit(self.text)}accepted=>{root.enter()}}
 }
-export struct Row { key:string, body:string, meta:string, tags:string, comment:string, pic:image, has:bool, archived:bool, has-title:bool, local-only:bool, reason:string, no-ocr-hint:bool, selected:bool }
+export struct Row { key:string, body:string, meta:string, tags:string, comment:string, pic:image, has:bool, archived:bool, has-title:bool, local-only:bool, reason:string, no-ocr-hint:bool, selected:bool, safe-url:string }
 export struct NearRow { key:string, body:string, meta:string, delta:string }
 export struct ScopeRow { id:string, label:string, detail:string, active:bool }
 export component Quick inherits Window {
- no-frame:true;always-on-top:true;width:590px;height:212px;background:Ink.panel;default-font-family:"Microsoft YaHei UI";
+ no-frame:true;always-on-top:true;width:590px;height:222px;background:Ink.panel;default-font-family:"Microsoft YaHei UI";
  in-out property<string> body;in-out property<string> comment;in property<string> source;in property<image> pic;
  callback finish(bool);
  callback paste-clip();
  public function ready(focus-body: bool){if (focus-body) { body-input.focus(); } else { note.focus(); }}
  forward-focus:body-input;
+ Rectangle{width:parent.width;height:parent.height;border-width:1px;border-color:Ink.line;background:transparent;}
  keys:=FocusScope{key-pressed(e)=>{if(e.text==Key.Escape){root.finish(false);return accept;}return reject;}
  VerticalLayout{padding:22px;spacing:10px;
  Txt{text:"浮光    /    "+root.source;color:Ink.accent;height:24px;}
@@ -74,7 +112,7 @@ export component Quick inherits Window {
  if root.pic.width>0:Image{source:root.pic;width:60px;height:42px;image-fit:contain;}
  body-input:=Field{value<=>root.body;hint:"留下这一刻（可空框直写正文）";enter=>{root.finish(true)}}}
  note:=Field{value<=>root.comment;hint:"写下想法或 #标签";enter=>{root.finish(true)}}
- HorizontalLayout{height:26px;spacing:10px;
+ HorizontalLayout{height:32px;spacing:10px;
     Btn{width:88px;label:"贴入剪贴板";hit=>{root.paste-clip();body-input.focus();}}
     Txt{text:"Esc   取消                                  Enter   拾入浮光";color:Ink.dim;horizontal-alignment:right;}
  }
@@ -124,8 +162,11 @@ export component Main inherits Window{
  callback preview(int);
  private property<length> feed-y;
  private property<bool> switching;
- private property<string> reading;
- private property<string> reading-meta;
+ in-out property<bool> detail-open;
+ in-out property<Row> detail-row;
+ in-out property<image> detail-pic;
+ in-out property<string> detail-comment;
+ in-out property<string> detail-tags;
  private property<Row> empty-row;
  // 刷新期间模型可能暂时为空，禁止访问已删除的行。
  private property<Row> current: !switching && pos >= 0 && pos < rows.length ? rows[pos] : empty-row;
@@ -141,6 +182,7 @@ export component Main inherits Window{
     if (review && !switching && pos >= 0 && pos < rows.length) { preview(pos); }
  }
  changed zoom => { if (!zoom) { large = empty-row.pic; } }
+ changed detail-open => { if (!detail-open) { detail-pic = empty-row.pic; } }
  callback refresh();callback action(string,string,string,string);callback review-action(string,string);callback pack-action(string);callback mcp-action(string,string);callback system(string);
  callback persist();
  public function select-page(p:string){
@@ -153,8 +195,10 @@ export component Main inherits Window{
  function end-review(){
     switching=true; review=false; page=0; feed-y=0px; keys.focus(); refresh();
  }
- function read(body:string, meta:string) {
-    reading=body; reading-meta=meta; keys.focus();
+ function open-detail(r:Row) {
+    detail-row=r; detail-pic=r.pic; detail-comment=r.comment; detail-tags=r.tags;
+    detail-open=true; keys.focus();
+    root.action("detail", r.key, "", "");
  }
  public function clamp-pos(){pos=max(0,min(pos,rows.length - 1));switching=false;}
  if !root.review:Rectangle{x:0;y:0;width:194px;height:parent.height;background:Ink.rail;
@@ -170,13 +214,13 @@ export component Main inherits Window{
     if(root.zoom){root.zoom=false;}
     else if(root.pack-open){root.pack-open=false;}
     else if(root.nearby-open){root.nearby-open=false;}
-    else if(root.reading!=""){root.reading="";}
+    else if(root.detail-open){root.detail-open=false;}
     else if(root.review){root.end-review();}
     else {root.settings=false;}
     return accept;
  }
  // 模态预览、文字输入与按住不放均不得误触删除或归档。
- if(root.zoom || root.pack-open || root.nearby-open || root.reading!=""){return accept;}
+ if(root.zoom || root.pack-open || root.nearby-open || root.detail-open){return accept;}
  if(root.review && !thought.editing){
     if(e.modifiers.control && (e.text=="z" || e.text=="Z") && !e.repeat){
        root.review-action("undo","");
@@ -195,13 +239,13 @@ export component Main inherits Window{
  return reject;}
  VerticalLayout{
  HorizontalLayout{height:54px;padding-left:22px;padding-right:10px;spacing:4px;
- Rectangle{width:24px;Rectangle{width:24px;height:24px;border-radius:12px;border-width:1.5px;border-color:Ink.accent;
+ Rectangle{width:24px;Rectangle{y:(parent.height - 24px)/2;width:24px;height:24px;border-radius:12px;border-width:1.5px;border-color:Ink.accent;
  Rectangle{x:16px;y:0;width:8px;height:8px;border-radius:4px;background:Ink.accent;}}}
  Txt{text:"  浮光";font-size:21px;font-weight:600;color:Ink.fg;width:90px;}
  TouchArea{pointer-event(e)=>{if(e.kind==PointerEventKind.down && e.button==PointerEventButton.left){root.system("drag");}}}
- Btn{width:44px;label:"—";hit=>{root.system("min")}}
- Btn{width:44px;label:"□";hit=>{root.system("max")}}
- Btn{width:44px;label:"×";hit=>{root.system("hide")}}
+ WinBtn{kind:"min";hit=>{root.system("min")}}
+ WinBtn{kind:"max";hit=>{root.system("max")}}
+ WinBtn{kind:"close";hit=>{root.system("hide")}}
  }
  HorizontalLayout{padding:18px;spacing:22px;
  if !root.review:VerticalLayout{width:164px;spacing:6px;
@@ -286,33 +330,55 @@ export component Main inherits Window{
      Rectangle{}
  }
  if !root.switching && root.rows.length>0:ScrollView{viewport-y<=>root.feed-y;viewport-width:self.visible-width;VerticalLayout{spacing:12px;padding-right:12px;
- for row in root.rows:Rectangle{height:row.has?265px:210px; background:Ink.panel;border-radius:16px;border-width:1px;border-color:row.selected?Ink.accent:Ink.line;
- VerticalLayout{padding:17px;spacing:8px;
- HorizontalLayout{height:30px;spacing:4px;
- Txt{text:row.meta;color:Ink.dim;font-size:12px;}
- Btn{width:46px;active:row.selected;label:row.selected?"已选":"选入";hit=>{root.action("select",row.key,"","")}}
- Btn{width:46px;label:"当时";hit=>{root.action("nearby",row.key,"","")}}
- if row.has-title:Btn{width:54px;label:"去标题";hit=>{root.action("clear_title",row.key,"","")}}
- Btn{width:46px;active:row.local-only;label:"本机";hit=>{root.action("local_only",row.key,"","")}}
- for x in ["复制",row.archived?"恢复":"归档","删除"]:Btn{width:48px;label:x;hit=>{root.action(x,row.key,"","")}}}
- if row.reason!="" || row.no-ocr-hint:HorizontalLayout{height:20px;spacing:10px;
-     if row.reason!="":Txt{text:row.reason;color:Ink.accent;font-size:12px;}
-     if row.no-ocr-hint:Txt{text:"图片未建文字索引";color:Ink.dim;font-size:12px;}
-     Rectangle{}
+ for row in root.rows:Rectangle{
+    height:row.has?192px:(row.comment!=""||row.tags!=""||row.safe-url!=""?152px:128px);
+    background:Ink.panel;
+    border-radius:16px;
+    border-width:1px;
+    border-color:row.selected?Ink.accent:card-touch.has-hover?Ink.accent.transparentize(0.55):Ink.line;
+    animate border-color { duration: 140ms; }
+    card-touch:=TouchArea{mouse-cursor:pointer;clicked=>{root.open-detail(row);}}
+    VerticalLayout{padding:18px;spacing:10px;
+       if row.has && row.body=="":HorizontalLayout{
+          Rectangle{width:240px;height:124px;border-radius:10px;clip:true;background:Ink.bg;border-width:1px;border-color:Ink.line;
+             Image{width:parent.width;height:parent.height;source:row.pic;image-fit:contain;}
+          }
+          Rectangle{}
+       }
+       if row.has && row.body!="":HorizontalLayout{spacing:16px;
+          Rectangle{width:152px;border-radius:10px;clip:true;background:Ink.bg;border-width:1px;border-color:Ink.line;
+             Image{width:parent.width;height:parent.height;source:row.pic;image-fit:contain;}
+          }
+          Rectangle{clip:true;
+             Txt{width:parent.width;height:parent.height;text:row.body;wrap:word-wrap;font-size:15.5px;vertical-alignment:top;color:Ink.fg;}
+          }
+       }
+       if !row.has:Rectangle{clip:true;
+          Txt{width:parent.width;height:parent.height;text:row.body;wrap:word-wrap;font-size:15.5px;vertical-alignment:top;color:Ink.fg;}
+       }
+       if row.comment!="" || row.tags!="" || row.safe-url!="":HorizontalLayout{height:20px;spacing:10px;
+          if row.safe-url!="":Txt{text:row.safe-url;color:Ink.accent;font-size:12px;}
+          if row.comment!="":Txt{text:row.comment;color:Ink.dim;font-size:12.5px;}
+          if row.tags!="":Txt{text:row.tags;color:Ink.accent;font-size:12.5px;}
+          Rectangle{}
+       }
+       HorizontalLayout{height:18px;spacing:8px;
+          Txt{text:row.meta;color:Ink.dim;font-size:12px;}
+          if row.reason!="":Txt{text:row.reason;color:Ink.accent;font-size:12px;}
+          if row.no-ocr-hint:Txt{text:"图片未建文字索引";color:Ink.dim;font-size:12px;}
+          Rectangle{}
+       }
+    }
+    // 卡片静息时保持纯净，仅悬停或已选中时在右上角显露轻量勾选圆点。
+    Rectangle{
+       x:parent.width - 34px;y:12px;width:22px;height:22px;border-radius:11px;
+       visible:card-touch.has-hover || pick-touch.has-hover || row.selected;
+       background:row.selected?Ink.accent:Ink.panel;
+       border-width:1px;border-color:row.selected?Ink.accent:Ink.line;
+       if row.selected:Txt{text:"✓";font-size:12px;font-weight:700;horizontal-alignment:center;color:Ink.light?#ffffff:Ink.bg;}
+       pick-touch:=TouchArea{mouse-cursor:pointer;clicked=>{root.action("select",row.key,"","")}}
+    }
  }
- HorizontalLayout{spacing:16px;
- if row.has:Rectangle{width:166px;Image{width:parent.width;height:parent.height;source:row.pic;image-fit:contain;}TouchArea{clicked=>{root.action("image",row.key,"","")}}}
- Rectangle{
-   clip:true;
-   Txt{width:parent.width;height:parent.height;text:row.body;wrap:word-wrap;font-size:16px;vertical-alignment:top;color:hover.has-hover?Ink.accent:Ink.fg;}
-   hover:=TouchArea{mouse-cursor:pointer;clicked=>{root.read(row.body,row.meta)}}
- }
- }
- HorizontalLayout{height:38px;spacing:8px;
- c:=Field{value:row.comment;hint:"添加批注";enter=>{root.action("save",row.key,self.value,t.value)}}
- t:=Field{width:170px;value:row.tags;hint:"#标签";enter=>{root.action("save",row.key,c.value,self.value)}}
- Btn{width:50px;label:"保存";hit=>{root.action("save",row.key,c.value,t.value)}}}
- }}
  Rectangle{}
  }}
  if root.page>0 || root.more:HorizontalLayout{height:34px;spacing:12px;
@@ -357,20 +423,48 @@ export component Main inherits Window{
     if root.can-undo:Btn{width:104px;label:"Ctrl+Z 撤销";hit=>{root.review-action("undo","");keys.focus();}}
  }
  }}
- // 展开长正文时独立滚动，关闭后保留原列表位置。
- if root.reading!="":Rectangle{
+ // 卡片详情弹层：所有微操作与批注编辑均收拢至此，保持列表卡片纯净。
+ if root.detail-open:Rectangle{
     background:#07090bb0;
-    TouchArea{clicked=>{root.reading="";}}
-    Rectangle{width:78%;height:78%;background:Ink.panel;border-radius:20px;border-width:1px;border-color:Ink.line;
+    TouchArea{clicked=>{root.detail-open=false;}}
+    Rectangle{width:78%;height:82%;background:Ink.panel;border-radius:20px;border-width:1px;border-color:Ink.line;
         TouchArea{}
-        VerticalLayout{padding:32px;spacing:22px;
-            HorizontalLayout{height:34px;
-                Txt{text:root.reading-meta;color:Ink.accent;}
-                Btn{width:96px;label:"关闭   Esc";hit=>{root.reading="";}}
+        VerticalLayout{padding:28px;spacing:14px;
+            HorizontalLayout{height:34px;spacing:10px;
+                Txt{text:root.detail-row.meta;color:Ink.accent;font-size:13px;}
+                Btn{width:92px;label:"关闭  Esc";hit=>{root.detail-open=false;}}
             }
-            ScrollView{viewport-width:self.visible-width;VerticalLayout{padding-right:14px;
-                Txt{text:root.reading;wrap:word-wrap;font-size:18px;overflow:clip;}
+            if root.detail-row.safe-url!="":HorizontalLayout{height:34px;spacing:10px;
+                Rectangle{background:Ink.bg;border-radius:9px;border-width:1px;border-color:Ink.line;
+                    HorizontalLayout{padding-left:12px;padding-right:12px;
+                        Txt{text:root.detail-row.safe-url;color:Ink.dim;font-size:13px;}
+                    }
+                }
+                Btn{width:96px;active:true;label:"打开原网页";hit=>{root.action("open_url",root.detail-row.key,"","");}}
+            }
+            if root.detail-row.has:Rectangle{height:32%;background:Ink.bg;border-radius:12px;border-width:1px;border-color:Ink.line;clip:true;
+                Image{width:parent.width;height:parent.height;source:root.detail-pic;image-fit:contain;}
+                TouchArea{mouse-cursor:pointer;clicked=>{root.action("image",root.detail-row.key,"","");}}
+            }
+            if root.detail-row.body!="":ScrollView{viewport-width:self.visible-width;VerticalLayout{padding-right:14px;
+                Txt{text:root.detail-row.body;wrap:word-wrap;font-size:17px;overflow:clip;}
             }}
+            if root.detail-row.body=="":Rectangle{}
+            HorizontalLayout{height:38px;spacing:8px;
+                Field{value<=>root.detail-comment;hint:"添加批注";enter=>{root.action("save",root.detail-row.key,root.detail-comment,root.detail-tags);}}
+                Field{width:180px;value<=>root.detail-tags;hint:"#标签";enter=>{root.action("save",root.detail-row.key,root.detail-comment,root.detail-tags);}}
+                Btn{width:58px;active:true;label:"保存";hit=>{root.action("save",root.detail-row.key,root.detail-comment,root.detail-tags);}}
+            }
+            HorizontalLayout{height:34px;spacing:6px;
+                Btn{width:76px;active:root.detail-row.selected;label:root.detail-row.selected?"已选入":"选入资料";hit=>{root.action("select",root.detail-row.key,"","");}}
+                Btn{width:72px;label:"看看当时";hit=>{root.action("nearby",root.detail-row.key,"","");}}
+                Btn{width:62px;active:root.detail-row.local-only;label:"仅本机";hit=>{root.action("local_only",root.detail-row.key,"","");}}
+                if root.detail-row.has-title:Btn{width:62px;label:"去标题";hit=>{root.action("clear_title",root.detail-row.key,"","");}}
+                Rectangle{}
+                Btn{width:56px;label:"复制";hit=>{root.action("复制",root.detail-row.key,"","");}}
+                Btn{width:56px;label:root.detail-row.archived?"恢复":"归档";hit=>{root.action(root.detail-row.archived?"恢复":"归档",root.detail-row.key,"","");}}
+                Btn{width:56px;label:"删除";hit=>{root.action("删除",root.detail-row.key,"","");root.detail-open=false;}}
+            }
         }
     }
  }
@@ -388,7 +482,7 @@ export component Main inherits Window{
             if root.nearby-rows.length==0:Txt{text:"前后 20 分钟内没有同设备收录。";color:Ink.dim;horizontal-alignment:center;height:80px;}
             if root.nearby-rows.length>0:ScrollView{viewport-width:self.visible-width;VerticalLayout{spacing:10px;padding-right:12px;
                 for item in root.nearby-rows:Rectangle{height:92px;background:Ink.bg;border-radius:12px;border-width:1px;border-color:Ink.line;
-                    TouchArea{mouse-cursor:pointer;clicked=>{root.nearby-open=false;root.read(item.body,item.meta)}}
+                    TouchArea{mouse-cursor:pointer;clicked=>{root.nearby-open=false;root.action("detail",item.key,"","")}}
                     VerticalLayout{padding:12px;spacing:4px;
                         HorizontalLayout{height:20px;
                             Txt{text:item.delta;color:Ink.accent;font-size:12px;width:92px;}

@@ -16,6 +16,40 @@ extern "system" {
     ) -> HANDLE;
 }
 
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: HWND,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
+}
+
+/// 严格校验 http/https 后交给系统默认浏览器打开，拒绝控制字符与空白。
+pub fn open_url(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    anyhow::ensure!(
+        (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+            && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "无效的网页链接"
+    );
+    let rc = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            wide("open").as_ptr(),
+            wide(trimmed).as_ptr(),
+            null_mut(),
+            null_mut(),
+            SW_SHOWNORMAL,
+        )
+    };
+    anyhow::ensure!(rc > 32, "无法打开默认浏览器");
+    Ok(())
+}
+
 /// 按数据目录隔离的单实例互斥锁，防止双进程抢占 Alt+Q / Alt+W 全局热键。
 pub struct InstanceLock(HANDLE);
 impl Drop for InstanceLock {
