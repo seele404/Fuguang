@@ -417,6 +417,7 @@ pub fn capture(target: usize, mut n: Note, dir: &Path) -> Result<Note> {
         anyhow::bail!("前台窗口已切换，请重新收录");
     }
     if let Some(t) = selected {
+        n.capture_method = "selection".into();
         n.content = t
     } else if let Ok(im) = clip.get_image() {
         let img =
@@ -428,9 +429,11 @@ pub fn capture(target: usize, mut n: Note, dir: &Path) -> Result<Note> {
         let img = image::DynamicImage::ImageRgba8(img);
         img.thumbnail(360, 360).save(dir.join(&t))?;
         img.save(dir.join(&p))?;
+        n.capture_method = "clipboard_image".into();
         n.image_path = Some(p);
         n.thumb_path = Some(t);
     } else {
+        n.capture_method = "clipboard_text".into();
         n.content = clip.get_text().unwrap_or_default()
     }
     Ok(n)

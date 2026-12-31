@@ -10,12 +10,12 @@ textarea{resize:vertical;margin:12px 0 6px}small,summary,time{color:#a7afbc;font
 </style>
 <header><strong>浮光</strong><small>FUGUANG　/　01</small></header>
 <details id="settings"><summary>连接设置</summary><input id="token" type="password" placeholder="服务器 Token"><button id="connect">保存并连接</button></details>
-<section><label><i>◎</i>拍一张<input hidden id="camera" type="file" accept="image/*" capture="environment"></label><label><i>▧</i>传截屏 / 图片<input hidden id="album" type="file" accept="image/*"></label></section>
+<section><label><i>◎</i>拍一张<input hidden id="camera" type="file" accept="image/*" capture="environment"></label><label><i>▧</i>传图片<input hidden id="album" type="file" accept="image/*"></label></section>
 <textarea rows="3" id="memo" placeholder="记一句…   #灵感"></textarea>
 <small id="pending"></small><button id="save">记一句　↗</button><p id="msg"></p><small>最近收录</small><main></main>
 <script>
 const $=s=>document.querySelector(s), token=$('#token'),memo=$('#memo'),msg=$('#msg'),save=$('#save')
-let file,device,key=new URLSearchParams(location.search).get('share'),busy=false
+let file,device,method,opId=null,key=new URLSearchParams(location.search).get('share'),busy=false
 token.value=localStorage.token||''
 $('#settings').open=!token.value
 $('#connect').onclick=()=>{localStorage.token=token.value.trim();$('#settings').open=false;recent()}
@@ -39,26 +39,27 @@ async function recent(){
 async function submit(){
  if(busy||(!file&&!memo.value.trim()))return
  busy=true;save.disabled=memo.disabled=$('#camera').disabled=$('#album').disabled=true
+ if(!opId)opId=(crypto.randomUUID?crypto.randomUUID():String(Date.now())+'-'+Math.random().toString(16).slice(2))
  msg.textContent='正在收录…'
  try{
  let content=memo.value
  if(file){
- let body=new FormData();body.append('file',file);body.append('collect','1');body.append('content',content);body.append('source_device',device)
- await api('/upload',{method:'POST',body})
- }else await api('/notes',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({content,source_device:'mobile_screenshot',source_app:'手机分享'})})
- msg.textContent='已拾入浮光';memo.value='';file=null;$('#pending').textContent='';save.textContent='记一句　↗'
+ let body=new FormData();body.append('file',file);body.append('collect','1');body.append('content',content);body.append('source_device',device||'mobile_image');body.append('capture_method',method||'mobile_image');body.append('op_id',opId)
+ await api('/upload',{method:'POST',headers:{'X-Idempotency-Key':opId},body})
+ }else await api('/notes',{method:'POST',headers:{'Content-Type':'application/json','X-Idempotency-Key':opId},body:JSON.stringify({content,source_device:'mobile_text',capture_method:'mobile_text',source_app:'手机文字'})})
+ msg.textContent='已拾入浮光';memo.value='';file=null;opId=null;$('#pending').textContent='';save.textContent='记一句　↗'
  if(key){await(await caches.open('shares')).delete(key);history.replaceState(null,'','/');key=null}
  recent()
- }catch(e){msg.textContent=e.message;save.textContent='重试收录'}
+ }catch(e){msg.textContent='上传失败，点此重试（'+e.message+'）';save.textContent='重试收录'}
  finally{busy=false;save.disabled=memo.disabled=$('#camera').disabled=$('#album').disabled=false}
 }
 save.onclick=submit
-for(const el of [$('#camera'),$('#album')])el.onchange=()=>{if(el.files.length){file=el.files[0];el.value='';device=el.id==='camera'?'mobile_camera':'mobile_screenshot';$('#pending').textContent=file.name;submit()}}
+for(const el of [$('#camera'),$('#album')])el.onchange=()=>{if(el.files.length){file=el.files[0];el.value='';opId=null;device=el.id==='camera'?'mobile_camera':'mobile_image';method=device;$('#pending').textContent=file.name;submit()}}
 if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js')
 async function init(){
  if(key?.startsWith('/pending/')){
  let r=await(await caches.open('shares')).match(key)
- if(r){let f=await r.formData();file=f.get('file');device='mobile_screenshot';memo.value=[...new Set(['title','text','url'].map(k=>f.get(k)).filter(Boolean))].join('\n');$('#pending').textContent=file?.name||'';return submit()}
+ if(r){let f=await r.formData();file=f.get('file');device=file?'mobile_image':'mobile_text';method='mobile_share';opId=null;memo.value=[...new Set(['title','text','url'].map(k=>f.get(k)).filter(Boolean))].join('\n');$('#pending').textContent=file?.name||'';return submit()}
  }
  if(token.value)recent()
 }

@@ -51,13 +51,63 @@ struct Remote<'a> {
     client: Client,
 }
 
+fn migrate_legacy_cursor_keys(db: &Db, legacy_key: &str, new_key: &str) -> Result<()> {
+    if legacy_key.is_empty() || legacy_key == new_key {
+        return Ok(());
+    }
+    let tx = db.0.unchecked_transaction()?;
+    let old_val: Option<SqlValue> = tx
+        .query_row("SELECT t FROM cursors WHERE url=?", [legacy_key], |r| {
+            r.get(0)
+        })
+        .ok();
+    if let Some(val) = old_val {
+        let has_new: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cursors WHERE url=?)",
+            [new_key],
+            |r| r.get(0),
+        )?;
+        if !has_new {
+            tx.execute(
+                "INSERT OR REPLACE INTO cursors(url,t) VALUES(?,?)",
+                params![new_key, val],
+            )?;
+        }
+        tx.execute("DELETE FROM cursors WHERE url=?", [legacy_key])?;
+    }
+    let prefix = format!("{legacy_key}/");
+    let rows: Vec<(String, SqlValue)> = {
+        let mut st = tx.prepare("SELECT url,t FROM cursors WHERE substr(url,1,?)=?")?;
+        let mapped = st.query_map(params![prefix.len() as i64, prefix], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, SqlValue>(1)?))
+        })?;
+        mapped.collect::<SqlResult<Vec<_>>>()?
+    };
+    for (old_url, val) in rows {
+        if let Some(rest) = old_url.strip_prefix(&prefix) {
+            let migrated = format!("{new_key}/{rest}");
+            tx.execute(
+                "INSERT OR IGNORE INTO cursors(url,t) VALUES(?,?)",
+                params![migrated, val],
+            )?;
+        }
+        tx.execute("DELETE FROM cursors WHERE url=?", [old_url])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 fn exchange(db: &Db, dir: &Path, url: &str, token: &str, changed: &mut bool) -> Result<()> {
+    let legacy_key = format!("{url}:{token}");
+    let key = sync_cursor_key(url, token);
+    // 迁移旧版含明文令牌的游标键，确保令牌不再留在数据库中。
+    migrate_legacy_cursor_keys(db, &legacy_key, &key)?;
     let remote = Remote {
         db,
         dir,
         url,
         token,
-        key: format!("{url}:{token}"),
+        key,
         client: Client::builder()
             .timeout(Duration::from_secs(25))
             .redirect(reqwest::redirect::Policy::none())
@@ -75,14 +125,14 @@ impl Remote<'_> {
         let mut errors = 0;
         let mut first = None;
         let until: i64 = self.db.0.query_row(
-            "SELECT IFNULL(MAX(t),0) FROM notes WHERE dirty=1",
+            "SELECT IFNULL(MAX(t),0) FROM notes WHERE dirty=1 AND IFNULL(json_extract(j,'$.local_only'),0)=0",
             [],
             |r| r.get(0),
         )?;
         while after < until {
             let page = {
                 let mut st = self.db.0.prepare(
-                    "SELECT j FROM notes WHERE dirty=1 AND t>? AND t<=? ORDER BY t LIMIT 32",
+                    "SELECT j FROM notes WHERE dirty=1 AND IFNULL(json_extract(j,'$.local_only'),0)=0 AND t>? AND t<=? ORDER BY t LIMIT 32",
                 )?;
                 let rows = st.query_map([after, until], |r| r.get::<_, String>(0))?;
                 rows.collect::<std::result::Result<Vec<_>, _>>()?
@@ -244,9 +294,51 @@ impl Remote<'_> {
         if skip {
             return Ok(false);
         }
-        self.db.save(n, false, false)?;
+        self.db.save_with_options(n, false, false, false)?;
         Ok(true)
     }
+}
+
+#[test]
+fn cursor_migration_removes_raw_token_and_local_only_is_not_uploaded() -> Result<()> {
+    let db = Db::open(":memory:")?;
+    let raw_key = "http://127.0.0.1:8787:secret-token";
+    let hashed_key = sync_cursor_key("http://127.0.0.1:8787", "secret-token");
+    db.0.execute("INSERT INTO cursors VALUES(?,?)", params![raw_key, 42])?;
+    db.0.execute(
+        "INSERT INTO cursors VALUES(?,?)",
+        params![format!("{raw_key}/abc.webp"), r#"{"image_path":"abc.webp"}"#],
+    )?;
+    migrate_legacy_cursor_keys(&db, raw_key, &hashed_key)?;
+    let raw_left: i64 = db.0.query_row(
+        "SELECT COUNT(*) FROM cursors WHERE url LIKE '%secret-token%'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(raw_left, 0);
+    let migrated_t: i64 =
+        db.0.query_row("SELECT t FROM cursors WHERE url=?", [&hashed_key], |r| {
+            r.get(0)
+        })?;
+    assert_eq!(migrated_t, 42);
+
+    // local_only 笔记不得进入 uploads 查询。
+    db.save(
+        Note {
+            content: "仅本机".into(),
+            local_only: true,
+            ..Default::default()
+        },
+        true,
+        false,
+    )?;
+    let pending: i64 = db.0.query_row(
+        "SELECT COUNT(*) FROM notes WHERE dirty=1 AND IFNULL(json_extract(j,'$.local_only'),0)=0",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(pending, 0);
+    Ok(())
 }
 
 #[test]

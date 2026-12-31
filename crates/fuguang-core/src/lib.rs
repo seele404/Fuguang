@@ -1,7 +1,10 @@
 use anyhow::{ensure, Result};
-pub use rusqlite::{params, Connection};
+pub use rusqlite::{params, types::Value as SqlValue, Connection, Result as SqlResult};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path, time::SystemTime};
+
+pub mod crypto;
+pub use crypto::{sha256_hex, sync_cursor_key};
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -14,6 +17,9 @@ pub struct Note {
     pub source_app: String,
     pub source_title: String,
     pub source_device: String,
+    pub capture_method: String,
+    pub source_url: Option<String>,
+    pub local_only: bool,
     pub status: String,
     pub tags: Vec<String>,
     pub reflection: String,
@@ -61,9 +67,21 @@ impl Note {
             matches!(self.status.as_str(), "inbox" | "archived")
                 && matches!(
                     self.source_device.as_str(),
-                    "desktop" | "mobile_camera" | "mobile_screenshot"
+                    "desktop"
+                        | "mobile_camera"
+                        | "mobile_screenshot"
+                        | "mobile_image"
+                        | "mobile_text"
                 )
         );
+        self.source_url = self.source_url.take().and_then(|u| {
+            let trimmed = u.trim();
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                Some(trimmed.to_owned())
+            } else {
+                None
+            }
+        });
         self.note_type = match (self.image_path.is_some(), self.content.trim().is_empty()) {
             (true, true) => "image",
             (true, false) => "mixed",
@@ -87,11 +105,37 @@ impl Note {
             }
         }
     }
+    /// 返回去掉凭证、查询参数与片段的安全展示链接，绝不外泄敏感 query。
+    pub fn safe_display_url(&self) -> Option<String> {
+        let raw = self.source_url.as_deref()?.trim();
+        let (scheme, rest) = if let Some(r) = raw.strip_prefix("https://") {
+            ("https://", r)
+        } else if let Some(r) = raw.strip_prefix("http://") {
+            ("http://", r)
+        } else {
+            return None;
+        };
+        let end = rest.find(['?', '#']).unwrap_or(rest.len());
+        let without_q = &rest[..end];
+        let (authority, path) = match without_q.find('/') {
+            Some(i) => (&without_q[..i], &without_q[i..]),
+            None => (without_q, ""),
+        };
+        let host = authority
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(authority);
+        if host.is_empty() {
+            return None;
+        }
+        Some(format!("{scheme}{host}{path}"))
+    }
     pub fn export(&self, base: &Path, out: &Path) -> Result<()> {
         ensure!(valid(&self.id));
         fs::create_dir_all(out.join("assets"))?;
         let file = out.join(format!("{}.md", self.id));
-        if self.deleted_at.is_some() {
+        // 仅本机记录与已删除墓碑都不允许留在导出目录（包括云盘同步目录）。
+        if self.deleted_at.is_some() || self.local_only {
             if file.exists() {
                 fs::remove_file(file)?
             }
@@ -133,13 +177,64 @@ pub struct Db(pub Connection);
 impl Db {
     pub fn open(p: impl AsRef<Path>) -> Result<Self> {
         let c = Connection::open(p)?;
-        c.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY,t INTEGER,j TEXT,dirty INTEGER);
+        // 先设置 busy_timeout 再切 WAL，缓解多进程/多线程首次并发打开时的锁竞争。
+        c.execute_batch(
+            "PRAGMA busy_timeout=5000;
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY,t INTEGER,j TEXT,dirty INTEGER);
 CREATE INDEX IF NOT EXISTS changes ON notes(t);
 CREATE INDEX IF NOT EXISTS dirty_changes ON notes(t) WHERE dirty=1;
 CREATE TABLE IF NOT EXISTS export_target(slot INTEGER PRIMARY KEY,path TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS export_queue(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE);
 CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(id UNINDEXED,body);
-CREATE TABLE IF NOT EXISTS cursors(url TEXT PRIMARY KEY,t INTEGER);")?;
+CREATE TABLE IF NOT EXISTS cursors(url TEXT PRIMARY KEY,t INTEGER);
+CREATE TABLE IF NOT EXISTS client_ops(op_id TEXT PRIMARY KEY,note_id TEXT NOT NULL,created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS review_state(id TEXT PRIMARY KEY,snooze_until INTEGER,last_shown_at INTEGER);
+CREATE TABLE IF NOT EXISTS privacy_rules(app TEXT PRIMARY KEY,hide_title INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS mcp_scopes(
+    scope_id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    client_name TEXT NOT NULL,
+    allow_reflection INTEGER NOT NULL DEFAULT 0,
+    allow_source INTEGER NOT NULL DEFAULT 0,
+    allow_images INTEGER NOT NULL DEFAULT 0,
+    expires_at INTEGER,
+    revoked_at INTEGER,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mcp_scope_notes(
+    scope_id TEXT NOT NULL,
+    note_id TEXT NOT NULL,
+    PRIMARY KEY(scope_id,note_id)
+);",
+        )?;
+        // 渐进式迁移：为旧库 notes 表补充 created_at 列并回填发生时间，保持向后兼容。
+        let has_created: bool = {
+            let mut st = c.prepare("PRAGMA table_info(notes)")?;
+            let cols = st.query_map([], |r| r.get::<_, String>(1))?;
+            let mut found = false;
+            for col in cols {
+                if col? == "created_at" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_created {
+            c.execute(
+                "ALTER TABLE notes ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        c.execute(
+            "UPDATE notes SET created_at = COALESCE(CAST(json_extract(j,'$.created_at') AS INTEGER), t) WHERE created_at = 0",
+            [],
+        )?;
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS notes_created ON notes(created_at DESC, id DESC)",
+            [],
+        )?;
         Ok(Self(c))
     }
     pub fn get(&self, id: &str) -> Result<Note> {
@@ -149,17 +244,48 @@ CREATE TABLE IF NOT EXISTS cursors(url TEXT PRIMARY KEY,t INTEGER);")?;
             |r| r.get::<_, String>(0),
         )?)?)
     }
-    // 服务端按提交顺序分配严格递增的游标。同毫秒的写入也不会漏拉。
-    pub fn save(&self, mut n: Note, dirty: bool, server: bool) -> Result<Note> {
+    pub fn save(&self, n: Note, dirty: bool, server: bool) -> Result<Note> {
+        self.save_with_options(n, dirty, server, false)
+    }
+    // 服务端按提交顺序分配严格递增的游标。墓碑默认优先于过期编辑，仅显式恢复可复活。
+    pub fn save_with_options(
+        &self,
+        mut n: Note,
+        mut dirty: bool,
+        server: bool,
+        allow_restore: bool,
+    ) -> Result<Note> {
         n.normalize()?;
         let tx = self.0.unchecked_transaction()?;
-        if server || dirty {
+        if !allow_restore && n.deleted_at.is_none() {
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT j FROM notes WHERE id=? AND json_extract(j,'$.deleted_at') IS NOT NULL",
+                    [&n.id],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(j) = existing {
+                return Ok(serde_json::from_str(&j)?);
+            }
+        }
+        // 仅本机记录在本地写入时强制 dirty=0，防止进入网络同步队列。
+        if !server && n.local_only {
+            dirty = false;
+        }
+        if server || dirty || n.updated_at == 0 {
             n.updated_at =
                 now().max(tx.query_row("SELECT IFNULL(MAX(t),0)+1 FROM notes", [], |r| r.get(0))?)
         }
         tx.execute(
-            "INSERT OR REPLACE INTO notes VALUES(?,?,?,?)",
-            params![n.id, n.updated_at, serde_json::to_string(&n)?, dirty],
+            "INSERT OR REPLACE INTO notes(id,t,j,dirty,created_at) VALUES(?,?,?,?,?)",
+            params![
+                n.id,
+                n.updated_at,
+                serde_json::to_string(&n)?,
+                dirty,
+                n.created_at
+            ],
         )?;
         // 在笔记事务内排队。每次变更新建序号，以便区分写盘期间的再次编辑。
         if !server {
@@ -167,6 +293,12 @@ CREATE TABLE IF NOT EXISTS cursors(url TEXT PRIMARY KEY,t INTEGER);")?;
                 "INSERT OR REPLACE INTO export_queue(id) SELECT ? WHERE EXISTS(SELECT 1 FROM export_target)",
                 [&n.id],
             )?;
+        }
+        if n.deleted_at.is_some() || n.status == "archived" {
+            tx.execute("DELETE FROM review_state WHERE id=?", [&n.id])?;
+        }
+        if n.deleted_at.is_some() || n.local_only {
+            tx.execute("DELETE FROM mcp_scope_notes WHERE note_id=?", [&n.id])?;
         }
         tx.execute("DELETE FROM search WHERE id=?", [&n.id])?;
         if n.deleted_at.is_none() {
@@ -188,6 +320,75 @@ CREATE TABLE IF NOT EXISTS cursors(url TEXT PRIMARY KEY,t INTEGER);")?;
         }
         tx.commit()?;
         Ok(n)
+    }
+    /// 查询幂等操作 ID 对应的已存笔记，避免客户端重试造成重复记录。
+    pub fn lookup_op(&self, op_id: &str) -> Result<Option<Note>> {
+        if op_id.is_empty() {
+            return Ok(None);
+        }
+        let note_id: Option<String> = self
+            .0
+            .query_row(
+                "SELECT note_id FROM client_ops WHERE op_id=?",
+                [op_id],
+                |r| r.get(0),
+            )
+            .ok();
+        match note_id {
+            Some(id) => Ok(Some(self.get(&id)?)),
+            None => Ok(None),
+        }
+    }
+    pub fn record_op(&self, op_id: &str, note_id: &str) -> Result<()> {
+        if op_id.is_empty() {
+            return Ok(());
+        }
+        self.0.execute(
+            "INSERT OR IGNORE INTO client_ops(op_id,note_id,created_at) VALUES(?,?,?)",
+            params![op_id, note_id, now()],
+        )?;
+        Ok(())
+    }
+    /// 读取隐藏窗口标题的应用名单（小写）。
+    pub fn hidden_title_apps(&self) -> Result<Vec<String>> {
+        let mut st = self
+            .0
+            .prepare("SELECT app FROM privacy_rules WHERE hide_title=1 ORDER BY app")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+    pub fn set_hidden_title_apps(&self, apps: &[String]) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute("DELETE FROM privacy_rules", [])?;
+        for app in apps {
+            let norm = app.trim().to_ascii_lowercase();
+            if !norm.is_empty() {
+                tx.execute(
+                    "INSERT OR REPLACE INTO privacy_rules(app,hide_title) VALUES(?,1)",
+                    [norm],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn is_title_hidden(&self, app: &str) -> Result<bool> {
+        let norm = app.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return Ok(false);
+        }
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM privacy_rules WHERE app=? AND hide_title=1)",
+            [norm],
+            |r| r.get(0),
+        )?)
+    }
+    /// 清除单条记录的窗口标题并同步更新 FTS5、导出队列和同步脏标记。
+    pub fn clear_source_title(&self, note_id: &str) -> Result<Note> {
+        let mut n = self.get(note_id)?;
+        n.source_title.clear();
+        let dirty = !n.local_only;
+        self.save_with_options(n, dirty, false, false)
     }
     /// 仅首次启用、切换路径或备份目录被移除后重建时，才把全部记录重新入队。
     pub fn export_pending(&self, base: &Path, out: &Path) -> Result<usize> {
@@ -382,5 +583,98 @@ fn incremental_backup_retries_only_failed_notes() -> Result<()> {
     assert_eq!(db.export_pending(&base, &out)?, 1);
     assert!(!md.exists());
     fs::remove_dir_all(base)?;
+    Ok(())
+}
+
+#[test]
+fn tombstone_blocks_stale_edit_until_explicit_restore() -> Result<()> {
+    let db = Db::open(":memory:")?;
+    let mut n = db.save(
+        Note {
+            content: "原文".into(),
+            ..Default::default()
+        },
+        true,
+        false,
+    )?;
+    n.deleted_at = Some(now());
+    let deleted = db.save(n.clone(), false, true)?;
+    assert!(deleted.deleted_at.is_some());
+
+    // 模拟旧设备离线修改后回写，不得静默复活已删除记录。
+    let mut stale = n.clone();
+    stale.deleted_at = None;
+    stale.content = "旧设备改动".into();
+    let kept = db.save(stale.clone(), false, false)?;
+    assert!(kept.deleted_at.is_some());
+    assert_eq!(db.get(&n.id)?.content, "原文");
+
+    // 显式恢复允许复活。
+    let restored = db.save_with_options(stale, true, false, true)?;
+    assert!(restored.deleted_at.is_none());
+    assert_eq!(db.get(&n.id)?.content, "旧设备改动");
+    Ok(())
+}
+
+#[test]
+fn local_only_blocks_export_and_clears_title_from_fts() -> Result<()> {
+    let db = Db::open(":memory:")?;
+    let base = std::env::temp_dir().join(id());
+    let out = base.join("backup");
+    let mut n = db.save(
+        Note {
+            content: "公开正文".into(),
+            source_app: "Code.exe".into(),
+            source_title: "SecretClientReport".into(),
+            ..Default::default()
+        },
+        true,
+        false,
+    )?;
+    assert_eq!(db.export_pending(&base, &out)?, 1);
+    let md = out.join(format!("{}.md", n.id));
+    assert!(md.exists());
+    assert_eq!(db.list(None, "SecretClientReport", "", false)?.len(), 1);
+
+    // 清除来源标题后应同步从 FTS 索引消失。
+    n = db.clear_source_title(&n.id)?;
+    assert!(n.source_title.is_empty());
+    assert!(db.list(None, "SecretClientReport", "", false)?.is_empty());
+
+    // 标记为仅本机后不得进入 dirty 队列，且导出时会移除旧 Markdown。
+    n.local_only = true;
+    db.save(n.clone(), true, false)?;
+    assert!(db.list(None, "", "", true)?.is_empty());
+    db.export_pending(&base, &out)?;
+    assert!(!md.exists());
+    fs::remove_dir_all(base)?;
+    Ok(())
+}
+
+#[test]
+fn privacy_rules_ops_and_safe_display_url() -> Result<()> {
+    let db = Db::open(":memory:")?;
+    db.set_hidden_title_apps(&["  WeChat.exe ".into(), "Slack.EXE".into()])?;
+    assert!(db.is_title_hidden("wechat.exe")?);
+    assert!(db.is_title_hidden("slack.exe")?);
+    assert!(!db.is_title_hidden("Code.exe")?);
+    assert_eq!(db.hidden_title_apps()?, vec!["slack.exe", "wechat.exe"]);
+
+    let n = db.save(
+        Note {
+            content: "幂等测试".into(),
+            source_url: Some("https://user:pass@example.com/a/b?token=secret#frag".into()),
+            ..Default::default()
+        },
+        true,
+        false,
+    )?;
+    assert_eq!(
+        n.safe_display_url().as_deref(),
+        Some("https://example.com/a/b")
+    );
+    db.record_op("op-123", &n.id)?;
+    assert_eq!(db.lookup_op("op-123")?.unwrap().id, n.id);
+    assert!(db.lookup_op("missing")?.is_none());
     Ok(())
 }

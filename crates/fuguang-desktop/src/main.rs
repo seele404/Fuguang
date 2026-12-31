@@ -68,8 +68,12 @@ fn notify(s: &str) {
     let t = s.to_owned();
     let _ = slint::invoke_from_event_loop(move || native::toast(&t));
 }
-fn store(db: &Db, n: Note) -> Result<()> {
+fn store(db: &Db, mut n: Note) -> Result<()> {
     let _guard = WRITE.lock().unwrap();
+    // 命中隐私规则时在落盘前清除来源标题，避免敏感标题进入索引、导出与同步。
+    if db.is_title_hidden(&n.source_app).unwrap_or(false) {
+        n.source_title.clear();
+    }
     db.save(n, true, false)?;
     Ok(())
 }
@@ -88,7 +92,10 @@ fn quick(n: Note, p: Option<Pixels>, s: Sender) -> Result<()> {
                 n.content = u.get_body().into();
                 n.reflection = u.get_comment().into();
                 if n.content.trim().is_empty() && n.image_path.is_none() {
-                    n.content = std::mem::take(&mut n.reflection)
+                    n.content = std::mem::take(&mut n.reflection);
+                    n.capture_method = "quick_input".into();
+                } else if n.capture_method.is_empty() {
+                    n.capture_method = "quick_input".into();
                 }
                 if n.content.trim().is_empty() && n.image_path.is_none() {
                     return;
