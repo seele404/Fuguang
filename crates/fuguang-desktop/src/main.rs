@@ -67,6 +67,13 @@ fn on_main(f: impl FnOnce(&Main) + Send + 'static) {
 }
 enum Job {
     Action(String, String, String, String),
+    SaveDetail {
+        key: String,
+        body: String,
+        comment: String,
+        tags: String,
+    },
+    ListUndo,
     Save(Note),
     Discard(Note),
     Appearance(sync::Config),
@@ -186,6 +193,7 @@ fn worker(
     fs::create_dir_all(&dir)?;
     let db = Db::open(root.join("notes.sqlite"))?;
     let mut undo_stack: Vec<fuguang_core::review::ReviewUndo> = Vec::new();
+    let mut last_list_undo: Option<(String, String, Option<i64>)> = None;
     let mut frozen_pack: Option<(
         fuguang_core::pack::FrozenPack,
         fuguang_core::pack::PackOptions,
@@ -511,6 +519,54 @@ fn worker(
                     store(&db, n)?;
                     notify("已拾入浮光")
                 }
+                Job::SaveDetail {
+                    key,
+                    body,
+                    comment,
+                    tags,
+                } => {
+                    let _guard = WRITE.lock().unwrap();
+                    let mut n = db.get(&key)?;
+                    if body.trim().is_empty() && n.image_path.is_none() {
+                        notify("正文不能为空");
+                        return Ok(());
+                    }
+                    n.content = body;
+                    n.reflection = comment;
+                    n.tags = tags
+                        .split_whitespace()
+                        .map(|x| x.trim_start_matches('#').to_owned())
+                        .collect();
+                    let updated = db.save(n, true, false)?;
+                    REVIEW_VERSIONS
+                        .lock()
+                        .unwrap()
+                        .insert(updated.id.clone(), updated.updated_at);
+                    let key_cmp = updated.id.clone();
+                    on_main(move |u| {
+                        if u.get_detail_open() && u.get_detail_row().key == key_cmp.as_str() {
+                            let row = library::row_from_note(updated, None, String::new(), false);
+                            u.set_detail_body(row.body.clone());
+                            u.set_detail_comment(row.comment.clone());
+                            u.set_detail_tags(row.tags.clone());
+                            u.set_detail_row(row);
+                        }
+                    });
+                    notify("已保存");
+                }
+                Job::ListUndo => {
+                    let Some((id, prev_status, prev_deleted_at)) = last_list_undo.take() else {
+                        on_main(|u| u.set_list_undo_msg("".into()));
+                        return Ok(());
+                    };
+                    let _guard = WRITE.lock().unwrap();
+                    let mut n = db.get(&id)?;
+                    n.status = prev_status;
+                    n.deleted_at = prev_deleted_at;
+                    db.save_with_options(n, true, false, true)?;
+                    on_main(|u| u.set_list_undo_msg("".into()));
+                    notify("已撤销");
+                }
                 Job::Action(a, k, c, t) => {
                     if a == "复制" {
                         native::copy(&db.get(&k)?, &dir)?;
@@ -536,20 +592,37 @@ fn worker(
                         db.save(n, dirty, false)?;
                     } else {
                         let mut n = db.get(&k)?;
-                        match a.as_str() {
-                            "d" | "删除" => n.deleted_at = Some(now()),
+                        let prev_status = n.status.clone();
+                        let prev_deleted_at = n.deleted_at;
+                        let undo_msg: Option<&str> = match a.as_str() {
+                            "d" | "删除" => {
+                                n.deleted_at = Some(now());
+                                Some("已左滑删除卡片")
+                            }
                             "save" => {
                                 n.reflection = c;
                                 n.tags = t
                                     .split_whitespace()
                                     .map(|x| x.trim_start_matches('#').to_owned())
-                                    .collect()
+                                    .collect();
+                                None
                             }
-                            "恢复" => n.status = "inbox".into(),
-                            "归档" | "e" => n.status = "archived".into(),
+                            "恢复" => {
+                                n.status = "inbox".into();
+                                Some("已恢复到待复盘")
+                            }
+                            "归档" | "e" => {
+                                n.status = "archived".into();
+                                Some("已归档卡片")
+                            }
                             _ => return Ok(()),
-                        }
+                        };
                         db.save(n, true, false)?;
+                        if let Some(msg) = undo_msg {
+                            last_list_undo = Some((k.clone(), prev_status, prev_deleted_at));
+                            let m = msg.to_owned();
+                            on_main(move |u| u.set_list_undo_msg(m.into()));
+                        }
                         if a == "save" {
                             notify("已保存");
                         }
@@ -681,6 +754,19 @@ fn open_main(tx: Sender, reads: mpsc::Sender<Read>) -> Result<()> {
                 let _ = r.send(Read::Preview(i, row.key.into()));
             }
         }
+    });
+    let s = tx.clone();
+    main.on_save_detail(move |key, body, comment, tags| {
+        let _ = s.send(Job::SaveDetail {
+            key: key.into(),
+            body: body.into(),
+            comment: comment.into(),
+            tags: tags.into(),
+        });
+    });
+    let s = tx.clone();
+    main.on_list_undo(move || {
+        let _ = s.send(Job::ListUndo);
     });
     let s = tx.clone();
     let r = reads.clone();

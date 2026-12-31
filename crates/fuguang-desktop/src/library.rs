@@ -271,6 +271,7 @@ pub fn worker(root: PathBuf, rx: mpsc::Receiver<Read>) -> Result<()> {
                             return;
                         }
                         let row = row_from_note(n, None, String::new(), false);
+                        u.set_detail_body(row.body.clone());
                         u.set_detail_comment(row.comment.clone());
                         u.set_detail_tags(row.tags.clone());
                         u.set_detail_row(row);
