@@ -54,6 +54,8 @@ mod tests {
     use super::*;
     #[test]
     fn old_settings_and_unknown_names() -> Result<()> {
+        assert_eq!(Config::default().theme, "晨纸海棠");
+        assert_eq!(name(&Config::default()), "晨纸海棠");
         for (json, want) in [
             (r#"{"light":true}"#, "纯净浅色"),
             (r#"{"light":false}"#, "纯净深色"),

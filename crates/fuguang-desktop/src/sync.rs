@@ -26,8 +26,8 @@ impl Default for Config {
             url: String::new(),
             token: String::new(),
             path: String::new(),
-            light: false,
-            theme: "夜墨白梅".into(),
+            light: true,
+            theme: "晨纸海棠".into(),
             include_old_review: true,
         }
     }
